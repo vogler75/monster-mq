@@ -754,7 +754,7 @@ CONFIGURATION:
 MORE INFO:
   Documentation: README.md
   Source: https://github.com/rocworks/monstermq
-  License: GNU General Public License v3.0
+  License: MIT License
         """.trimIndent())
     }
 

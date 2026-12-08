@@ -428,4 +428,4 @@ Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) before
 
 ## License
 
-GNU General Public License v3.0.
+MIT License. See [LICENSE](LICENSE) for details.
