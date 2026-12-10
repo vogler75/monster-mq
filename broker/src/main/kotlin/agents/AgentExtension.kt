@@ -1,322 +1,162 @@
 package at.rocworks.agents
 
-import at.rocworks.Const
 import at.rocworks.Monster
 import at.rocworks.Utils
 import at.rocworks.stores.DeviceConfig
 import at.rocworks.stores.DeviceConfigStoreFactory
 import at.rocworks.stores.IDeviceConfigStore
 import io.vertx.core.AbstractVerticle
+import io.vertx.core.DeploymentOptions
 import io.vertx.core.Future
 import io.vertx.core.Promise
-import io.vertx.core.eventbus.Message
+import io.vertx.core.Verticle
+import io.vertx.core.Vertx
+import io.vertx.core.eventbus.MessageConsumer
 import io.vertx.core.json.JsonObject
-import java.util.concurrent.ConcurrentHashMap
-import java.util.logging.Logger
 
-/**
- * Agent Extension - Cluster-aware coordinator for AI agents.
- *
- * Follows the same Extension + Connector pattern used by FlowEngineExtension
- * and all device bridges. Manages agent lifecycle: deploy, undeploy, toggle.
- */
-class AgentExtension : AbstractVerticle() {
+/** Cluster-aware coordinator for agent deployments. All lifecycle state belongs to this verticle's context. */
+class AgentExtension internal constructor(
+    private val nodeIdOverride: String?,
+    private val storeOverride: IDeviceConfigStore?,
+    private val executorFactory: (DeviceConfig) -> Verticle
+) : AbstractVerticle() {
+    constructor() : this(null, null, ::AgentExecutor)
 
-    private val logger: Logger = Utils.getLogger(this::class.java)
-
+    private val logger = Utils.getLogger(AgentExtension::class.java)
     private lateinit var deviceStore: IDeviceConfigStore
-    private val agentVerticles = ConcurrentHashMap<String, String>() // agentName -> deploymentId
     private lateinit var currentNodeId: String
+    private val agentVerticles = mutableMapOf<String, String>() // agent name -> deployment ID
+    private val changes = mutableMapOf<String, Future<Void>>()
+    private val initialDeployments = Promise.promise<Void>()
+    private var configConsumer: MessageConsumer<JsonObject>? = null
+    private var stopping = false
 
     companion object {
         const val ADDRESS_AGENT_CONFIG_CHANGED = "agent.config.changed"
+
+        internal fun publishConfigChange(vertx: Vertx, operation: String, name: String, device: DeviceConfig? = null) {
+            val change = JsonObject().put("operation", operation).put("deviceName", name)
+                .put("deviceType", DeviceConfig.DEVICE_TYPE_AGENT)
+            if (device != null) change.put("device", device.toJsonObject())
+            vertx.eventBus().publish(ADDRESS_AGENT_CONFIG_CHANGED, change)
+        }
     }
 
     override fun start(startPromise: Promise<Void>) {
-        logger.fine("Starting AgentExtension...")
-
-        try {
-            currentNodeId = Monster.getClusterNodeId(vertx)
-            logger.fine("AgentExtension running on node: $currentNodeId")
-
-            initializeDeviceStore()
-                .compose { loadAndDeployAgents() }
-                .compose { setupEventBusHandlers() }
-                .onComplete { result ->
-                    if (result.succeeded()) {
-                        logger.fine("AgentExtension started successfully")
-                        startPromise.complete()
-                    } else {
-                        logger.severe("Failed to start AgentExtension: ${result.cause()?.message}")
-                        startPromise.fail(result.cause())
-                    }
-                }
-
-        } catch (e: Exception) {
-            logger.severe("Exception during AgentExtension startup: ${e.message}")
-            e.printStackTrace()
-            startPromise.fail(e)
-        }
+        currentNodeId = nodeIdOverride ?: Monster.getClusterNodeId(vertx)
+        initializeDeviceStore()
+            .compose {
+                // Subscribe first so changes received while deploying the initial snapshot aren't lost.
+                vertx.eventBus().consumer<JsonObject>(ADDRESS_AGENT_CONFIG_CHANGED) { message ->
+                    handleConfigChange(message.body())
+                }.also { configConsumer = it }.completion()
+            }
+            .compose { loadAndDeployAgents() }
+            .onComplete { result ->
+                initialDeployments.handle(result)
+                if (result.failed()) logger.severe("Failed to start AgentExtension: ${result.cause().message}")
+                startPromise.handle(result)
+            }
     }
 
     override fun stop(stopPromise: Promise<Void>) {
-        logger.fine("Stopping AgentExtension...")
-
-        try {
-            val agentNames = agentVerticles.keys.toList()
-
-            if (agentNames.isEmpty()) {
-                deviceStore.close().onComplete {
-                    logger.info("AgentExtension stopped successfully")
-                    stopPromise.complete()
-                }
-                return
+        stopping = true
+        val unregistered = configConsumer?.unregister() ?: Future.succeededFuture()
+        unregistered.transform { Future.join(changes.values.toList()).mapEmpty<Void>() }
+            .transform {
+                Future.join(agentVerticles.keys.toList().map(::undeployAgent)).mapEmpty<Void>()
             }
-
-            var completed = 0
-            agentNames.forEach { agentName ->
-                undeployAgent(agentName).onComplete {
-                    completed++
-                    if (completed == agentNames.size) {
-                        deviceStore.close().onComplete {
-                            logger.info("AgentExtension stopped successfully")
-                            stopPromise.complete()
-                        }
-                    }
-                }
+            .transform { result ->
+                val closed = if (::deviceStore.isInitialized) deviceStore.close() else Future.succeededFuture()
+                closed.compose { if (result.succeeded()) Future.succeededFuture<Void>() else Future.failedFuture(result.cause()) }
             }
-
-        } catch (e: Exception) {
-            logger.severe("Exception during AgentExtension stop: ${e.message}")
-            stopPromise.fail(e)
-        }
+            .onComplete(stopPromise)
     }
 
     private fun initializeDeviceStore(): Future<Void> {
-        val promise = Promise.promise<Void>()
+        val config = context.config()
+        val configStoreType = Monster.getConfigStoreType(config)
+        val store = storeOverride ?: if (configStoreType != "NONE") {
+            DeviceConfigStoreFactory.create(configStoreType, config, vertx)
+        } else null
+        if (store == null) {
+            return Future.failedFuture("No DeviceConfigStore available (ConfigStoreType: $configStoreType), AgentExtension disabled")
+        }
+        deviceStore = store
+        return store.initialize()
+    }
 
-        try {
-            val config = vertx.orCreateContext.config()
-            val configStoreType = Monster.getConfigStoreType(config)
+    private fun shouldDeploy(device: DeviceConfig): Boolean =
+        device.type == DeviceConfig.DEVICE_TYPE_AGENT && device.enabled &&
+            (device.nodeId == "*" || device.nodeId == currentNodeId)
 
-            val store = if (configStoreType != "NONE") {
-                DeviceConfigStoreFactory.create(configStoreType, config, vertx)
-            } else {
+    private fun loadAndDeployAgents(): Future<Void> = deviceStore.getAllDevices().compose { devices ->
+        val deployments = devices.filter(::shouldDeploy).map { agent ->
+            deployAgent(agent).recover { error ->
+                logger.warning("Failed to deploy agent ${agent.name}: ${error.message}")
+                Future.succeededFuture()
+            }
+        }
+        Future.all(deployments).mapEmpty()
+    }
+
+    private fun deployAgent(device: DeviceConfig): Future<Void> {
+        return try {
+            val options = DeploymentOptions().setConfig(context.config())
+            vertx.deployVerticle(executorFactory(device), options).map { deploymentId ->
+                agentVerticles[device.name] = deploymentId
+                logger.info("Deployed agent ${device.name} (deploymentId: $deploymentId)")
                 null
             }
-
-            if (store != null) {
-                deviceStore = store
-                deviceStore.initialize().onComplete { result ->
-                    if (result.succeeded()) {
-                        logger.fine("Agent device store initialized successfully")
-                        promise.complete()
-                    } else {
-                        logger.severe("Failed to initialize DeviceConfigStore: ${result.cause()?.message}")
-                        promise.fail(RuntimeException("Failed to initialize database"))
-                    }
-                }
-            } else {
-                val message = "No DeviceConfigStore available (ConfigStoreType: $configStoreType), AgentExtension disabled"
-                logger.warning(message)
-                promise.fail(RuntimeException(message))
-            }
-
         } catch (e: Exception) {
-            logger.severe("Failed to create DeviceConfigStore: ${e.message}")
-            promise.fail(RuntimeException("Failed to initialize database"))
+            Future.failedFuture(e)
+        }
+    }
+
+    private fun undeployAgent(name: String): Future<Void> {
+        val id = agentVerticles[name] ?: return Future.succeededFuture()
+        return vertx.undeploy(id).recover { error ->
+            // Do not launch a replacement while the old deployment is still alive.
+            if (id in vertx.deploymentIDs()) Future.failedFuture(error) else Future.succeededFuture()
+        }.onSuccess {
+            agentVerticles.remove(name)
+            logger.info("Undeployed agent $name")
+        }
+    }
+
+    private fun handleConfigChange(change: JsonObject) {
+        if (stopping) return
+        val operation = change.getString("operation")
+        val name = change.getString("deviceName") ?: return
+        if (operation !in setOf("add", "update", "toggle", "delete")) {
+            logger.warning("Unknown agent config change operation: $operation")
+            return
+        }
+        val device = try {
+            if (operation == "delete") null else DeviceConfig.fromJsonObject(change.getJsonObject("device"))
+        } catch (e: Exception) {
+            logger.warning("Invalid agent config change for $name: ${e.message}")
+            return
+        }
+        if (device != null && (device.name != name || device.type != DeviceConfig.DEVICE_TYPE_AGENT)) {
+            logger.warning("Ignoring agent config change with mismatched device data for $name")
+            return
         }
 
-        return promise.future()
-    }
-
-    private fun isAgentForThisNode(device: DeviceConfig): Boolean {
-        return device.nodeId == "*" || device.nodeId == currentNodeId
-    }
-
-    private fun loadAndDeployAgents(): Future<Void> {
-        val promise = Promise.promise<Void>()
-
-        // Load all devices and filter: type=Agent, enabled, assigned to this node or wildcard "*"
-        deviceStore.getAllDevices().onComplete { result ->
-            if (result.succeeded()) {
-                val agents = result.result().filter {
-                    it.type == DeviceConfig.DEVICE_TYPE_AGENT && it.enabled && isAgentForThisNode(it)
-                }
-                logger.fine("Found ${agents.size} enabled agents for node $currentNodeId")
-
-                if (agents.isEmpty()) {
-                    promise.complete()
-                    return@onComplete
-                }
-
-                var completedCount = 0
-                var successCount = 0
-
-                agents.forEach { agent ->
-                    deployAgent(agent).onComplete { deployResult ->
-                        completedCount++
-                        if (deployResult.succeeded()) {
-                            successCount++
-                        } else {
-                            logger.warning("Failed to deploy agent ${agent.name}: ${deployResult.cause()?.message}")
-                        }
-                        if (completedCount == agents.size) {
-                            logger.info("Agent deployment completed: $successCount/$completedCount agents deployed")
-                            promise.complete()
-                        }
-                    }
-                }
-            } else {
-                logger.severe("Failed to load agents: ${result.cause()?.message}")
-                promise.fail(result.cause())
+        val previous = changes[name] ?: Future.succeededFuture()
+        val completion = Promise.promise<Void>()
+        val current = completion.future()
+        changes[name] = current
+        previous.transform { initialDeployments.future() }.compose {
+            if (stopping) Future.succeededFuture()
+            else undeployAgent(name).compose {
+                if (!stopping && device != null && shouldDeploy(device)) deployAgent(device)
+                else Future.succeededFuture()
             }
-        }
-
-        return promise.future()
-    }
-
-    private fun deployAgent(deviceConfig: DeviceConfig): Future<String> {
-        val promise = Promise.promise<String>()
-
-        try {
-            val executor = AgentExecutor(deviceConfig)
-            val agentCfg = AgentConfig.fromJsonObject(deviceConfig.config)
-            // Avoid blocked-thread warnings during long LLM calls: align with per-agent taskTimeoutSeconds (+30s buffer)
-            val maxWorkerNs = (agentCfg.taskTimeoutSeconds + 30) * 1_000_000_000L
-            val options = io.vertx.core.DeploymentOptions()
-                .setConfig(vertx.orCreateContext.config())
-                .setMaxWorkerExecuteTime(maxWorkerNs)
-                .setMaxWorkerExecuteTimeUnit(java.util.concurrent.TimeUnit.NANOSECONDS)
-            vertx.deployVerticle(executor, options).onComplete { deployResult ->
-                if (deployResult.succeeded()) {
-                    val deploymentId = deployResult.result()
-                    agentVerticles[deviceConfig.name] = deploymentId
-                    logger.info("Deployed agent ${deviceConfig.name} (deploymentId: $deploymentId)")
-                    promise.complete(deviceConfig.name)
-                } else {
-                    logger.severe("Failed to deploy agent ${deviceConfig.name}: ${deployResult.cause()?.message}")
-                    deployResult.cause()?.printStackTrace()
-                    promise.fail(deployResult.cause())
-                }
-            }
-        } catch (e: Exception) {
-            logger.severe("Error deploying agent ${deviceConfig.name}: ${e.message}")
-            promise.fail(e)
-        }
-
-        return promise.future()
-    }
-
-    private fun undeployAgent(agentName: String): Future<Void> {
-        val promise = Promise.promise<Void>()
-
-        try {
-            val deploymentId = agentVerticles.remove(agentName)
-            if (deploymentId != null) {
-                vertx.undeploy(deploymentId).onComplete { result ->
-                    if (result.succeeded()) {
-                        logger.info("Undeployed agent $agentName")
-                    } else {
-                        logger.warning("Error undeploying agent $agentName: ${result.cause()?.message}")
-                    }
-                    promise.complete()
-                }
-            } else {
-                promise.complete()
-            }
-        } catch (e: Exception) {
-            logger.severe("Error undeploying agent $agentName: ${e.message}")
-            promise.fail(e)
-        }
-
-        return promise.future()
-    }
-
-    private fun setupEventBusHandlers(): Future<Void> {
-        val promise = Promise.promise<Void>()
-
-        try {
-            vertx.eventBus().consumer<JsonObject>(ADDRESS_AGENT_CONFIG_CHANGED) { message ->
-                handleAgentConfigChange(message)
-            }
-            promise.complete()
-        } catch (e: Exception) {
-            promise.fail(e)
-        }
-
-        return promise.future()
-    }
-
-    private fun handleAgentConfigChange(message: Message<JsonObject>) {
-        try {
-            val changeData = message.body()
-            val operation = changeData.getString("operation")
-            val deviceName = changeData.getString("deviceName")
-
-            logger.finer("Handling agent config change: $operation for $deviceName")
-
-            when (operation) {
-                "add", "update" -> {
-                    val deviceJson = changeData.getJsonObject("device")
-                    val device = DeviceConfig.fromJsonObject(deviceJson)
-
-                    if (isAgentForThisNode(device) && device.enabled) {
-                        undeployAgent(deviceName)
-                            .compose { deployAgent(device) }
-                            .onComplete { result ->
-                                if (result.succeeded()) {
-                                    message.reply(JsonObject().put("success", true))
-                                } else {
-                                    message.fail(500, result.cause()?.message ?: "Deployment failed")
-                                }
-                            }
-                    } else {
-                        undeployAgent(deviceName)
-                            .onComplete { message.reply(JsonObject().put("success", true)) }
-                    }
-                }
-
-                "toggle" -> {
-                    val deviceJson = changeData.getJsonObject("device")
-                    if (deviceJson != null) {
-                        val device = DeviceConfig.fromJsonObject(deviceJson)
-                        if (isAgentForThisNode(device) && device.enabled) {
-                            undeployAgent(deviceName)
-                                .compose { deployAgent(device) }
-                                .onComplete { deployResult ->
-                                    if (deployResult.succeeded()) {
-                                        logger.info("Enabled and deployed agent: $deviceName")
-                                        message.reply(JsonObject().put("success", true))
-                                    } else {
-                                        message.fail(500, deployResult.cause()?.message ?: "Deployment failed")
-                                    }
-                                }
-                        } else {
-                            undeployAgent(deviceName).onComplete {
-                                logger.info("Disabled and undeployed agent: $deviceName")
-                                message.reply(JsonObject().put("success", true))
-                            }
-                        }
-                    } else {
-                        message.fail(500, "No device data in toggle message")
-                    }
-                }
-
-                "delete" -> {
-                    undeployAgent(deviceName)
-                        .onComplete { message.reply(JsonObject().put("success", true)) }
-                }
-
-                else -> {
-                    message.fail(400, "Unknown operation: $operation")
-                }
-            }
-
-        } catch (e: Exception) {
-            logger.severe("Error handling agent config change: ${e.message}")
-            e.printStackTrace()
-            message.fail(500, e.message)
+        }.onComplete { result ->
+            if (changes[name] === current) changes.remove(name)
+            if (result.failed()) logger.warning("Agent $operation failed for $name: ${result.cause().message}")
+            completion.handle(result)
         }
     }
 }

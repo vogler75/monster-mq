@@ -7,11 +7,8 @@ import at.rocworks.bus.EventBusAddresses
 import at.rocworks.data.BrokerMessage
 import at.rocworks.data.BulkClientMessage
 import at.rocworks.stores.DeviceConfig
-import at.rocworks.extensions.graphql.JwtService
 import at.rocworks.stores.DeviceConfigStoreFactory
-import dev.langchain4j.mcp.client.DefaultMcpClient
 import dev.langchain4j.mcp.client.McpClient
-import dev.langchain4j.mcp.client.transport.http.StreamableHttpMcpTransport
 import dev.langchain4j.mcp.McpToolProvider
 import at.rocworks.genai.decision.IDecisionProvider
 import at.rocworks.genai.decision.OpenRouterDecisionProvider
@@ -19,7 +16,6 @@ import dev.langchain4j.data.message.AiMessage
 import dev.langchain4j.data.message.TextContent
 import dev.langchain4j.model.chat.ChatModel
 import dev.langchain4j.model.chat.StreamingChatModel
-import dev.langchain4j.model.chat.response.ChatResponse
 import dev.langchain4j.service.MemoryId
 import dev.langchain4j.service.TokenStream
 import dev.langchain4j.service.tool.ToolExecution
@@ -46,11 +42,11 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.Callable
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Callable
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeoutException
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicLong
 import java.util.logging.Logger
 
@@ -91,10 +87,11 @@ class AgentExecutor(
     @Volatile
     private var currentContextData: String? = null
     private var globalConfig: JsonObject? = null
-    private var mcpToolProvider: dev.langchain4j.mcp.McpToolProvider? = null
+    private var mcpToolProvider: McpToolProvider? = null
     private var conversationLog: Logger? = null
     private var conversationLogHandler: java.util.logging.FileHandler? = null
     private var llmWorkerExecutor: WorkerExecutor? = null
+    private var workQueue: AgentWorkQueue? = null
 
     private val clientId = "agent-${deviceConfig.name}"
     private val forwardingClientId = "agent-${deviceConfig.name}-fwd"
@@ -183,7 +180,9 @@ class AgentExecutor(
             logger.fine("Starting agent ${deviceConfig.name} (provider: ${agentConfig.providerName ?: agentConfig.provider}, trigger: ${agentConfig.triggerType})")
 
             globalConfig = vertx.orCreateContext.config()
-            llmWorkerExecutor = createLlmWorkerExecutor()
+            val worker = createLlmWorkerExecutor()
+            llmWorkerExecutor = worker
+            workQueue = AgentWorkQueue(worker) { busy -> publishHealthStatus(if (busy) "running" else "ready") }
 
             // Initialize conversation log file if enabled
             if (agentConfig.conversationLogEnabled) {
@@ -236,8 +235,7 @@ class AgentExecutor(
                                 }
                                 doStart(startPromise)
                             } catch (e: Exception) {
-                                logger.severe("Failed to start agent ${deviceConfig.name}: ${e.message}")
-                                startPromise.fail(e)
+                                failStart(startPromise, e)
                             }
                         }
                 } else {
@@ -268,9 +266,7 @@ class AgentExecutor(
             }
 
         } catch (e: Exception) {
-            logger.severe("Failed to start agent ${deviceConfig.name}: ${e.message}")
-            e.printStackTrace()
-            startPromise.fail(e)
+            failStart(startPromise, e)
         }
     }
 
@@ -335,10 +331,7 @@ class AgentExecutor(
 
     private fun doStart(startPromise: Promise<Void>) {
         try {
-            val sessionHandler = Monster.getSessionHandler()
-            if (decisionProvider != null) {
-                logger.info("Agent ${deviceConfig.name} running in DECISION mode (provider: ${decisionProvider?.providerName})")
-            } else {
+            if (decisionProvider == null) {
                 // Create tools
                 val archiveHandler = Monster.getArchiveHandler()
                 agentTools = AgentTools(
@@ -370,9 +363,39 @@ class AgentExecutor(
                     maxCallDepth = agentConfig.maxCallDepth
                 )
 
-                // Build AI Service with ReAct loop
+                if (agentConfig.mcpServers.isNotEmpty() || agentConfig.useMonsterMqMcp) {
+                    val internalPort = if (agentConfig.useMonsterMqMcp) {
+                        globalConfig!!.getJsonObject("MCP", JsonObject()).getInteger("Port", 3000)
+                    } else null
+                    AgentMcpClients.start(vertx, DeviceConfigStoreFactory.getSharedInstance(),
+                        agentConfig.mcpServers, internalPort, agentName).onComplete { result ->
+                        if (result.succeeded()) {
+                            mcpClients.addAll(result.result())
+                            finishStart(startPromise)
+                        } else {
+                            failStart(startPromise, result.cause())
+                        }
+                    }
+                    return
+                }
+            }
+            finishStart(startPromise)
+        } catch (e: Exception) {
+            failStart(startPromise, e)
+        }
+    }
+
+    private fun finishStart(startPromise: Promise<Void>) {
+        try {
+            if (decisionProvider != null) {
+                logger.info("Agent $agentName running in DECISION mode (provider: ${decisionProvider?.providerName})")
+            } else {
+                if (mcpClients.isNotEmpty()) {
+                    mcpToolProvider = McpToolProvider.builder().mcpClients(mcpClients).build()
+                }
                 buildAiService()
             }
+            val sessionHandler = Monster.getSessionHandler()
 
             // Register EventBus consumer to receive MQTT messages
             if (sessionHandler != null) {
@@ -405,16 +428,23 @@ class AgentExecutor(
             startPromise.complete()
 
         } catch (e: Exception) {
-            logger.severe("Failed to start agent ${deviceConfig.name}: ${e.message}")
-            e.printStackTrace()
-            startPromise.fail(e)
+            failStart(startPromise, e)
         }
+    }
+
+    private fun failStart(startPromise: Promise<Void>, error: Throwable) {
+        logger.severe("Failed to start agent $agentName: ${error.message}")
+        val cleanup = Promise.promise<Void>()
+        stop(cleanup)
+        cleanup.future().onComplete { startPromise.tryFail(error) }
     }
 
     override fun stop(stopPromise: Promise<Void>) {
         logger.fine("Stopping agent ${deviceConfig.name}...")
 
         try {
+            // Reject queued work and unblock any worker waiting for a sub-agent before teardown.
+            val drained = workQueue?.close() ?: Future.succeededFuture<Void>()
             // Cancel timers
             cronTimerId?.let { vertx.cancelTimer(it) }
             taskTimeoutTimerId?.let { vertx.cancelTimer(it) }
@@ -441,14 +471,15 @@ class AgentExecutor(
                 sessionHandler.unregisterInternalClient(forwardingClientId)
             }
 
-            // Close MCP clients
-            mcpClients.forEach { client ->
-                try { client.close() } catch (e: Exception) {
-                    logger.warning("Error closing MCP client: ${e.message}")
-                }
-            }
-            mcpClients.clear()
+            drained.onComplete { finishStop(stopPromise) }
+        } catch (e: Exception) {
+            logger.warning("Error stopping agent $agentName: ${e.message}")
+            stopPromise.tryComplete()
+        }
+    }
 
+    private fun finishStop(stopPromise: Promise<Void>) {
+        try {
             // Release chat memory (the persistent store is shared by all agents and ref-counted)
             synchronized(memories) { memories.clear() }
             chatMemoryStore?.let {
@@ -477,8 +508,14 @@ class AgentExecutor(
             // Publish offline status
             publishHealthStatus("stopped")
 
-            logger.info("Agent ${deviceConfig.name} stopped")
-            stopPromise.complete()
+            val clients = mcpClients.toList()
+            mcpClients.clear()
+            mcpToolProvider = null
+            AgentMcpClients.close(vertx, clients).onComplete { result ->
+                if (result.failed()) logger.warning("Error closing MCP clients: ${result.cause().message}")
+                logger.info("Agent $agentName stopped")
+                stopPromise.tryComplete()
+            }
 
         } catch (e: Exception) {
             logger.warning("Error stopping agent ${deviceConfig.name}: ${e.message}")
@@ -546,15 +583,7 @@ class AgentExecutor(
             .executeToolsConcurrently()
             .chatRequestTransformer { request -> injectContextData(request) }
 
-        // Add MCP tool providers if configured
-        if (agentConfig.mcpServers.isNotEmpty() || agentConfig.useMonsterMqMcp) {
-            if (mcpToolProvider == null) {
-                mcpToolProvider = createMcpToolProvider(agentConfig.mcpServers, agentConfig.useMonsterMqMcp, globalConfig!!)
-            }
-            if (mcpToolProvider != null) {
-                builder.toolProvider(mcpToolProvider)
-            }
-        }
+        mcpToolProvider?.let { builder.toolProvider(it) }
 
         // Handle hallucinated tool names gracefully instead of throwing
         builder.hallucinatedToolNameStrategy { request ->
@@ -727,87 +756,6 @@ class AgentExecutor(
         } else {
             logger.warning("Agent ${deviceConfig.name}: no next cron execution found")
         }
-    }
-
-    private fun createMcpToolProvider(serverNames: List<String>, useMonsterMqMcp: Boolean, globalConfig: JsonObject): McpToolProvider? {
-        val clients = mutableListOf<McpClient>()
-
-        // Add MonsterMQ's own MCP server if enabled
-        if (useMonsterMqMcp) {
-            try {
-                val mcpConfig = globalConfig.getJsonObject("MCP", JsonObject())
-                val mcpPort = mcpConfig.getInteger("Port", 3000)
-                val mcpUrl = "http://localhost:$mcpPort/mcp"
-
-                // Generate an internal JWT token for the agent
-                val token = JwtService.generateToken("agent-${deviceConfig.name}", true)
-
-                logger.fine("Creating MonsterMQ MCP client at $mcpUrl")
-
-                val transport = StreamableHttpMcpTransport.builder()
-                    .url(mcpUrl)
-                    .customHeaders(mapOf("Authorization" to "Bearer $token"))
-                    .build()
-
-                val client = DefaultMcpClient.builder()
-                    .key("monstermq")
-                    .transport(transport)
-                    .build()
-
-                clients.add(client)
-                mcpClients.add(client)
-                logger.fine("MonsterMQ MCP client created")
-            } catch (e: Exception) {
-                logger.warning("Failed to create MonsterMQ MCP client: ${e.message}")
-            }
-        }
-
-        // Add external MCP servers
-        val deviceStore = DeviceConfigStoreFactory.getSharedInstance()
-        if (deviceStore != null) {
-            for (serverName in serverNames) {
-                try {
-                    val deviceFuture = deviceStore.getDevice(serverName)
-                    val countDownLatch = java.util.concurrent.CountDownLatch(1)
-                    var device: DeviceConfig? = null
-                    deviceFuture.onComplete { result ->
-                        if (result.succeeded()) device = result.result()
-                        countDownLatch.countDown()
-                    }
-                    countDownLatch.await(5, java.util.concurrent.TimeUnit.SECONDS)
-
-                    if (device == null || device!!.type != DeviceConfig.DEVICE_TYPE_MCP_SERVER) {
-                        logger.warning("MCP server config not found: $serverName")
-                        continue
-                    }
-
-                    val mcpConfig = McpServerConfig.fromJsonObject(device!!.config)
-                    logger.fine("Creating MCP client for ${serverName}: ${mcpConfig.url}")
-
-                    val transport = StreamableHttpMcpTransport.builder()
-                        .url(mcpConfig.url)
-                        .build()
-
-                    val client = DefaultMcpClient.builder()
-                        .key(serverName)
-                        .transport(transport)
-                        .build()
-
-                    clients.add(client)
-                    mcpClients.add(client)
-                    logger.fine("MCP client created for $serverName")
-
-                } catch (e: Exception) {
-                    logger.warning("Failed to create MCP client for $serverName: ${e.message}")
-                }
-            }
-        }
-
-        if (clients.isEmpty()) return null
-
-        return McpToolProvider.builder()
-            .mcpClients(clients)
-            .build()
     }
 
     private fun buildTriggerContextBlock(triggerContext: TriggerContext?): String {
@@ -1575,7 +1523,7 @@ class AgentExecutor(
     }
 
     private fun createLlmWorkerExecutor(): WorkerExecutor {
-        val maxExecuteSeconds = maxOf(agentConfig.taskTimeoutSeconds + 60, 60 * 60)
+        val maxExecuteSeconds = agentConfig.taskTimeoutSeconds.coerceAtLeast(1) + 60
         logger.fine("Agent ${deviceConfig.name} LLM worker max execute time: ${maxExecuteSeconds}s")
         return vertx.createSharedWorkerExecutor(
             "agent-llm-${deviceConfig.name}",
@@ -1585,15 +1533,8 @@ class AgentExecutor(
         )
     }
 
-    private fun executeLlmBlocking(block: () -> LlmOutcome): Future<LlmOutcome> {
-        val callable = Callable { block() }
-        return llmWorkerExecutor?.executeBlocking(callable) ?: vertx.executeBlocking(callable)
-    }
-
-    private fun executeDecisionBlocking(block: () -> String): Future<String> {
-        val callable = Callable { block() }
-        return llmWorkerExecutor?.executeBlocking(callable) ?: vertx.executeBlocking(callable)
-    }
+    private fun <T> submitAgentWork(block: () -> T): Future<T> =
+        workQueue?.submit(block) ?: Future.failedFuture(RejectedExecutionException("Agent is not running"))
 
     private fun executeDecisionAgentWithCallback(
         userMessage: String,
@@ -1607,100 +1548,96 @@ class AgentExecutor(
             return
         }
 
-        val txId = Utils.getUuid()
-        currentTransactionId = txId
-        writeToConversationLog { sb ->
-            sb.append("================================================================================\n")
-            sb.append("TRANSACTION START (DECISION) | ID: $txId | Time: ${Instant.now()} | Source: $source")
-            if (taskId != null) {
-                sb.append(" | Task ID: $taskId")
-            }
-            sb.append("\n--------------------------------------------------------------------------------\n\n")
-        }
-
-        messagesProcessed.incrementAndGet()
-        publishHealthStatus("running")
-        logger.fine("Agent ${deviceConfig.name} processing decision task from $source")
-
-        executeDecisionBlocking {
-            llmCalls.incrementAndGet()
-            val state = buildContextSnapshot(triggerContext, userMessage)
-            val questions = extractDecisionQuestions()
-            val model = agentConfig.model?.takeIf { it.isNotBlank() } ?: "typesafe/jev-1.13"
-
+        submitAgentWork {
+            messagesProcessed.incrementAndGet()
+            logger.fine("Agent $agentName processing decision task from $source")
+            val txId = Utils.getUuid()
             writeToConversationLog { sb ->
-                sb.append("  DECISION_REQUEST:\n")
-                sb.append("    model: \"$model\"\n")
-                sb.append("    timestamp: \"${Instant.now()}\"\n")
-                sb.append("    questions:\n")
-                sb.append(formatJsonAsYaml(questions.encode(), 6))
-                sb.append("\n    state:\n")
-                sb.append(formatJsonAsYaml(state.encode(), 6))
-                sb.append("\n\n")
+                sb.append("================================================================================\n")
+                sb.append("TRANSACTION START (DECISION) | ID: $txId | Time: ${Instant.now()} | Source: $source")
+                if (taskId != null) sb.append(" | Task ID: $taskId")
+                sb.append("\n--------------------------------------------------------------------------------\n\n")
             }
-
-            val startTime = System.currentTimeMillis()
-            val debugInput = JsonObject()
-                .put("model", model)
-                .put("timestamp", Instant.now().toString())
-                .put("questions", questions)
-                .put("state", state)
-            publishDebug("input", debugInput)
-
+            var success = false
             try {
-                val future = provider.decide(model, questions, state, agentConfig.taskTimeoutSeconds)
-                val responseJson = future.get(agentConfig.taskTimeoutSeconds + 5, TimeUnit.SECONDS)
-                val durationMs = System.currentTimeMillis() - startTime
-
-                publishDebug("output", responseJson)
+                llmCalls.incrementAndGet()
+                val state = buildContextSnapshot(triggerContext, userMessage)
+                val questions = extractDecisionQuestions()
+                val model = agentConfig.model?.takeIf { it.isNotBlank() } ?: "typesafe/jev-1.13"
 
                 writeToConversationLog { sb ->
-                    sb.append("  DECISION_RESPONSE:\n")
+                    sb.append("  DECISION_REQUEST:\n")
+                    sb.append("    model: \"$model\"\n")
                     sb.append("    timestamp: \"${Instant.now()}\"\n")
-                    sb.append("    durationMs: $durationMs\n")
-                    sb.append("    response:\n")
-                    sb.append(formatJsonAsYaml(responseJson.encode(), 6))
+                    sb.append("    questions:\n")
+                    sb.append(formatJsonAsYaml(questions.encode(), 6))
+                    sb.append("\n    state:\n")
+                    sb.append(formatJsonAsYaml(state.encode(), 6))
                     sb.append("\n\n")
                 }
 
-                responseJson.encode()
-            } catch (e: Exception) {
-                val durationMs = System.currentTimeMillis() - startTime
-                val cause = e.cause ?: e
-                val debugError = JsonObject()
+                val startTime = System.currentTimeMillis()
+                val debugInput = JsonObject()
+                    .put("model", model)
                     .put("timestamp", Instant.now().toString())
-                    .put("durationMs", durationMs)
-                    .put("error", cause.message)
-                publishDebug("error", debugError)
+                    .put("questions", questions)
+                    .put("state", state)
+                publishDebug("input", debugInput)
 
-                writeToConversationLog { sb ->
-                    sb.append("  DECISION_ERROR:\n")
-                    sb.append("    timestamp: \"${Instant.now()}\"\n")
-                    sb.append("    durationMs: $durationMs\n")
-                    sb.append("    error: \"${cause.message}\"\n\n")
+                try {
+                    val future = provider.decide(model, questions, state, agentConfig.taskTimeoutSeconds)
+                    val responseJson = future.get(agentConfig.taskTimeoutSeconds + 5, TimeUnit.SECONDS)
+                    val durationMs = System.currentTimeMillis() - startTime
+
+                    publishDebug("output", responseJson)
+
+                    writeToConversationLog { sb ->
+                        sb.append("  DECISION_RESPONSE:\n")
+                        sb.append("    timestamp: \"${Instant.now()}\"\n")
+                        sb.append("    durationMs: $durationMs\n")
+                        sb.append("    response:\n")
+                        sb.append(formatJsonAsYaml(responseJson.encode(), 6))
+                        sb.append("\n\n")
+                    }
+
+                    responseJson.encode().also { success = true }
+                } catch (e: Exception) {
+                    val durationMs = System.currentTimeMillis() - startTime
+                    val cause = e.cause ?: e
+                    val debugError = JsonObject()
+                        .put("timestamp", Instant.now().toString())
+                        .put("durationMs", durationMs)
+                        .put("error", cause.message)
+                    publishDebug("error", debugError)
+
+                    writeToConversationLog { sb ->
+                        sb.append("  DECISION_ERROR:\n")
+                        sb.append("    timestamp: \"${Instant.now()}\"\n")
+                        sb.append("    durationMs: $durationMs\n")
+                        sb.append("    error: \"${cause.message}\"\n\n")
+                    }
+                    throw cause
                 }
-                throw cause
+            } finally {
+                writeToConversationLog { sb ->
+                    sb.append("--------------------------------------------------------------------------------\n")
+                    sb.append("TRANSACTION END (DECISION) | ID: $txId | Status: ${if (success) "SUCCESS" else "FAILED"}\n")
+                    sb.append("================================================================================\n\n")
+                }
             }
         }.onComplete { result ->
-            writeToConversationLog { sb ->
-                sb.append("--------------------------------------------------------------------------------\n")
-                sb.append("TRANSACTION END (DECISION) | ID: $txId | Status: ${if (result.succeeded()) "SUCCESS" else "FAILED"}\n")
-                sb.append("================================================================================\n\n")
-            }
-            if (txId == currentTransactionId) {
-                currentTransactionId = null
-            }
             if (result.succeeded()) {
                 val response = result.result()
                 callback(response, null)
             } else {
                 errors.incrementAndGet()
                 val cause = result.cause()
-                logger.warning("Decision Agent ${deviceConfig.name} failed: ${cause?.message}")
-                publishError(cause?.message ?: "Unknown error")
+                if (cause !is RejectedExecutionException) {
+                    logger.warning("Decision Agent $agentName failed: ${cause?.message}")
+                    publishError(cause?.message ?: "Unknown error")
+                }
                 callback(null, cause?.message ?: "Unknown error")
             }
-            publishHealthStatus("ready")
         }
     }
 
@@ -1723,13 +1660,11 @@ class AgentExecutor(
             return
         }
 
-        messagesProcessed.incrementAndGet()
-        publishHealthStatus("running")
-        logger.fine("Agent ${deviceConfig.name} processing message from ${request.source}")
-
         // Everything below runs on the agent's single LLM worker thread, so requests are processed
         // one after another and the per-request state (task, call stack, context) never overlaps.
-        executeLlmBlocking {
+        submitAgentWork {
+            messagesProcessed.incrementAndGet()
+            logger.fine("Agent $agentName processing message from ${request.source}")
             val txId = Utils.getUuid()
             currentTransactionId = txId
             currentTaskId = request.taskId
@@ -1800,11 +1735,12 @@ class AgentExecutor(
             } else {
                 errors.incrementAndGet()
                 val cause = result.cause()
-                logger.warning("Agent ${deviceConfig.name} LLM call failed: ${cause?.message}")
-                if (cause != null) logger.fine { cause.stackTraceToString() }
+                if (cause !is RejectedExecutionException) {
+                    logger.warning("Agent $agentName LLM call failed: ${cause?.message}")
+                    if (cause != null) logger.fine { cause.stackTraceToString() }
+                }
                 callback(null, cause?.message ?: "Unknown error")
             }
-            publishHealthStatus("ready")
         }
     }
 
@@ -1823,33 +1759,15 @@ class AgentExecutor(
     private fun invokeStreaming(service: AgentStreamingAiService, sessionId: String, request: AgentRequest): LlmOutcome {
         val streamId = request.taskId ?: currentTransactionId ?: Utils.getUuid()
         val topic = a2aAgentTopic("stream/$streamId")
-        val seq = AtomicLong(0)
-        val executions = java.util.Collections.synchronizedList(mutableListOf<ToolExecution>())
-        val completion = CompletableFuture<ChatResponse>()
-        var error: String? = null
-        try {
-            service.chat(sessionId, request.userMessage)
-                .onPartialResponse { token -> publishStreamChunk(topic, streamId, seq.getAndIncrement(), token, false) }
-                .beforeToolExecution { logToolRequest(it.request()) }
-                .onToolExecuted { execution ->
-                    executions.add(execution)
-                    logToolResult(execution)
-                }
-                .onCompleteResponse { completion.complete(it) }
-                .onError { completion.completeExceptionally(it) }
-                .start()
-            val response = completion.get(maxOf(agentConfig.taskTimeoutSeconds + 60, 60 * 60), TimeUnit.SECONDS)
-            return LlmOutcome(response.aiMessage()?.text(), executions.toList())
-        } catch (e: java.util.concurrent.ExecutionException) {
-            val cause = e.cause ?: e
-            error = cause.message
-            throw (cause as? Exception) ?: e
-        } catch (e: Exception) {
-            error = e.message
-            throw e
-        } finally {
-            publishStreamChunk(topic, streamId, seq.getAndIncrement(), "", true, error)
+        val executions = mutableListOf<ToolExecution>()
+        val call = AgentStreamingCall(agentConfig.taskTimeoutSeconds) { sequence, token, done, error ->
+            publishStreamChunk(topic, streamId, sequence, token, done, error)
         }
+        val response = call.run(service.chat(sessionId, request.userMessage), ::logToolRequest) { execution ->
+            executions.add(execution)
+            logToolResult(execution)
+        }
+        return LlmOutcome(response.aiMessage()?.text(), executions.toList())
     }
 
     private fun publishStreamChunk(topic: String, streamId: String, seq: Long, token: String, done: Boolean, error: String? = null) {

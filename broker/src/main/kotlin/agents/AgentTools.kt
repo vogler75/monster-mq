@@ -2,12 +2,14 @@ package at.rocworks.agents
 
 import at.rocworks.Const
 import at.rocworks.Monster
+import at.rocworks.MqttValidation
 import at.rocworks.Utils
 import at.rocworks.handlers.ArchiveGroup
 import at.rocworks.handlers.ArchiveHandler
 import at.rocworks.stores.IMessageArchiveExtended
 import at.rocworks.stores.IMessageStore
 import at.rocworks.data.BrokerMessage
+import at.rocworks.data.TopicTree
 import dev.langchain4j.agent.tool.P
 import dev.langchain4j.agent.tool.Tool
 import io.vertx.core.Vertx
@@ -45,10 +47,14 @@ class AgentTools(
     private val getCurrentCallStack: (() -> List<String>)? = null,
     private val maxCallDepth: Int = DEFAULT_MAX_CALL_DEPTH,
     // Publishes a task to another agent; defaults to the broker session handler (overridable for tests)
-    private val taskPublisher: ((topic: String, payload: String) -> Boolean)? = null
+    private val taskPublisher: ((topic: String, payload: String) -> Boolean)? = null,
+    private val messagePublisher: (BrokerMessage) -> Boolean = { message ->
+        Monster.getSessionHandler()?.let { it.publishMessage(message); true } ?: false
+    }
 ) {
     companion object {
         const val DEFAULT_MAX_CALL_DEPTH = 5
+        private val RESERVED_PUBLISH_NAMESPACES = listOf("a2a/v1", "\$SYS")
     }
 
     private val logger: Logger = Utils.getLogger(AgentTools::class.java)
@@ -84,22 +90,36 @@ class AgentTools(
         @P("The MQTT topic to publish to") topic: String,
         @P("The message payload (text or JSON)") payload: String
     ): String {
-        if (allowedPublishTopics.isNotEmpty() && !at.rocworks.data.TopicTree.anyMatch(allowedPublishTopics, topic)) {
-            val errorMsg = "Publish rejected: topic '$topic' does not match any allowed publish topics."
-            logger.warning("publishMessage error for agent $agentName: $errorMsg Allowed topics: $allowedPublishTopics")
-            return logTool("publishMessage", "topic=$topic", errorMsg)
+        val args = "topic=$topic"
+        if (!isValidTopicName(topic)) {
+            return logTool("publishMessage", args, "Publish rejected: invalid MQTT topic name.")
+        }
+        val reserved = RESERVED_PUBLISH_NAMESPACES.firstOrNull { isInsideNamespace(topic, it) }
+        // A broad filter such as '#' is not an explicit grant to publish internal protocol traffic.
+        val matchingFilters = if (reserved == null) allowedPublishTopics else allowedPublishTopics.filter { filter ->
+            isInsideNamespace(filter, reserved) && MqttValidation.isValidTopicFilter(filter)
+        }
+        if ((reserved != null || allowedPublishTopics.isNotEmpty()) && !TopicTree.anyMatch(matchingFilters, topic)) {
+            val reason = if (reserved != null) "reserved namespace '$reserved' needs an explicit allowlist entry"
+                else "does not match any allowed publish topics"
+            return logTool("publishMessage", args, "Publish rejected: topic '$topic' $reason.")
         }
         val result = try {
-            val msg = BrokerMessage(agentClientId, topic, payload)
-            val handler = Monster.getSessionHandler()
-            handler?.publishMessage(msg)
-            "Published to $topic"
+            if (messagePublisher(BrokerMessage(agentClientId, topic, payload))) "Published to $topic"
+            else "Error publishing: broker session handler unavailable."
         } catch (e: Exception) {
             logger.warning("publishMessage error: ${e.message}")
             "Error publishing: ${e.message}"
         }
-        return logTool("publishMessage", "topic=$topic", result)
+        return logTool("publishMessage", args, result)
     }
+
+    private fun isInsideNamespace(value: String, namespace: String): Boolean =
+        value == namespace || value.startsWith("$namespace/")
+
+    private fun isValidTopicName(topic: String): Boolean =
+        MqttValidation.isValidTopicName(topic) && Charsets.UTF_8.newEncoder().canEncode(topic) &&
+            topic.toByteArray(Charsets.UTF_8).size <= 65_535
 
     @Tool("List the running flow engine instances with their input and output topics. " +
         "To trigger a flow, publish a value to one of its input topics with publishMessage; " +
@@ -228,16 +248,20 @@ class AgentTools(
 
     private val notesPrefix = "a2a/v1/$a2aOrg/$a2aSite/agents/$agentName/memory"
 
+    private fun noteTopic(key: String): String? = "$notesPrefix/$key".takeIf {
+        key.isNotBlank() && !key.startsWith('/') && !key.endsWith('/') && isValidTopicName(it)
+    }
+
     @Tool("Save a note to persistent memory. Use this to remember observations, decisions, or learned information across invocations. Keys can be hierarchical (e.g., 'decisions/heater', 'observations/2024-03-20').")
     fun saveNote(
         @P("A descriptive key for the note (e.g., 'last_decision', 'user_preference/threshold')") key: String,
         @P("The content to store (text or JSON)") content: String
     ): String {
+        val topic = noteTopic(key) ?: return logTool("saveNote", "key=$key", "Invalid note key.")
         val result = try {
-            val topic = "$notesPrefix/$key"
             val msg = BrokerMessage(agentClientId, topic, content).cloneWithRetainFlag(true)
-            Monster.getSessionHandler()?.publishMessage(msg)
-            "Saved note '$key'"
+            if (messagePublisher(msg)) "Saved note '$key'"
+            else "Error saving note: broker session handler unavailable."
         } catch (e: Exception) {
             logger.warning("saveNote error: ${e.message}")
             "Error saving note: ${e.message}"
@@ -249,9 +273,9 @@ class AgentTools(
     fun recallNote(
         @P("The exact key of the note to retrieve") key: String
     ): String {
+        val topic = noteTopic(key) ?: return logTool("recallNote", "key=$key", "Invalid note key.")
         val result = try {
-            val topic = "$notesPrefix/$key"
-            val store = Monster.getRetainedStore()
+            val store = retainedStore ?: Monster.getRetainedStore()
             if (store == null) return logTool("recallNote", "key=$key", "No retained store available")
             val msg = store[topic]
             if (msg != null) {
@@ -272,7 +296,10 @@ class AgentTools(
     ): String {
         val result = try {
             val fullPattern = "$notesPrefix/$pattern"
-            val store = Monster.getRetainedStore()
+            if (pattern.isBlank() || !MqttValidation.isValidTopicFilter(fullPattern)) {
+                return logTool("searchNotes", "pattern=$pattern", "Invalid note search pattern.")
+            }
+            val store = retainedStore ?: Monster.getRetainedStore()
             if (store == null) return logTool("searchNotes", "pattern=$pattern", "No retained store available")
             val results = JsonArray()
             var count = 0
@@ -300,15 +327,15 @@ class AgentTools(
     fun deleteNote(
         @P("The exact key of the note to delete") key: String
     ): String {
+        val topic = noteTopic(key) ?: return logTool("deleteNote", "key=$key", "Invalid note key.")
         val result = try {
-            val topic = "$notesPrefix/$key"
             // Publishing an empty retained message deletes the retained entry
             val msg = BrokerMessage(
                 Utils.getUuid(), 0, topic, ByteArray(0), 0,
                 isRetain = true, isDup = false, isQueued = false, clientId = agentClientId
             )
-            Monster.getSessionHandler()?.publishMessage(msg)
-            "Deleted note '$key'"
+            if (messagePublisher(msg)) "Deleted note '$key'"
+            else "Error deleting note: broker session handler unavailable."
         } catch (e: Exception) {
             logger.warning("deleteNote error: ${e.message}")
             "Error deleting note: ${e.message}"

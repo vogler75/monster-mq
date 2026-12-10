@@ -47,7 +47,7 @@ Agents are configured via the GraphQL API or dashboard. Key fields and runtime d
 | `persistMemory` | Boolean | `false` | Store chat memory in the configured database (`DefaultStoreType`: SQLite, Postgres, MongoDB) so it survives restarts; otherwise it is kept in memory |
 | `streamingEnabled` | Boolean | `false` | Stream the answer token by token (see [Streaming](#streaming)) |
 | `maxCallDepth` | Int | `5` | Max nesting depth of agent-to-agent invocations; deeper calls and call cycles are rejected |
-| `allowedPublishTopics` | List | `[]` | Topic filters `publishMessage` may publish to (empty = all) |
+| `allowedPublishTopics` | List | `[]` | Topic filters `publishMessage` may publish to (empty = all non-reserved topics) |
 | `mcpServers` | List | `[]` | External MCP server names to connect |
 | `useMonsterMqMcp` | Boolean | `false` | Connect to MonsterMQ's built-in MCP server |
 | `defaultArchiveGroup` | String | `"Default"` | Archive group for built-in data tools |
@@ -259,6 +259,13 @@ use the `default` session. A2A tasks with a `sessionId` use that session, so a c
 multi-turn conversation; tasks without one share the `default` session when `stateEnabled` is true and
 start fresh otherwise. With `persistMemory` the sessions are stored in the broker database.
 
+## Request Capacity
+
+Each agent runs one LLM request at a time and queues up to 16 more. When the
+queue is full, new requests are rejected rather than accumulated. A2A callers
+receive a failed response with a busy error. Agent health returns to `ready`
+only once both the active request and the pending queue are finished.
+
 ## Streaming
 
 With `streamingEnabled` (and a provider that supports streaming: Gemini, OpenAI, Azure OpenAI, Claude,
@@ -269,8 +276,9 @@ a2a/v1/{org}/{site}/agents/{name}/stream/{taskId}
 {"taskId": "...", "agent": "...", "seq": 12, "token": "Hel", "done": false}
 ```
 
-The final chunk has `"done": true` (and `"error"` if the call failed). Runs without a task ID use the
-transaction ID. The final answer is still published to the reply and output topics as usual.
+The final chunk has `"done": true` (and `"error"` if the call failed or exceeded
+`taskTimeoutSeconds`). Runs without a task ID use the transaction ID. The final
+answer is still published to the reply and output topics as usual.
 
 The dashboard's Agent Monitor shows streamed answers live. GraphQL clients can subscribe with:
 
@@ -441,7 +449,10 @@ When `subAgents` is non-empty and `subAgentsAllowAll` is false:
 
 Additional controls: `isolatedAgent: true` prevents discovery/invocation of other
 agents; `visibleAgentTags` restricts targets by tag. `allowedPublishTopics` limits
-the built-in `publishMessage` tool when non-empty. `timezone` controls scheduled
+the built-in `publishMessage` tool when non-empty. Publishing under `a2a/v1` or
+`$SYS` requires a matching filter rooted in that namespace; a broad filter such
+as `#` does not grant access. Use the dedicated orchestration and note tools
+instead of granting generic access to internal topics. `timezone` controls scheduled
 execution; `conversationLogEnabled` enables full conversation logging. See
 [schema-agents.graphqls](../broker/src/main/resources/schema-agents.graphqls).
 

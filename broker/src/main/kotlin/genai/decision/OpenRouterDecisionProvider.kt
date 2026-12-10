@@ -21,8 +21,6 @@ class OpenRouterDecisionProvider(
         val options = WebClientOptions()
             .setKeepAlive(true)
             .setConnectTimeout(10000)
-            .setTrustAll(true)
-            .setVerifyHost(false)
         WebClient.create(vertx, options)
     }
 

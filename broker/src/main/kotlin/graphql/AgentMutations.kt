@@ -360,19 +360,10 @@ class AgentMutations(
     }
 
     private fun notifyConfigChange(operation: String, device: DeviceConfig) {
-        val changeData = JsonObject()
-            .put("operation", operation)
-            .put("deviceName", device.name)
-            .put("deviceType", DeviceConfig.DEVICE_TYPE_AGENT)
-            .put("device", device.toJsonObject())
-        vertx.eventBus().request<JsonObject>(AgentExtension.ADDRESS_AGENT_CONFIG_CHANGED, changeData).onComplete {}
+        AgentExtension.publishConfigChange(vertx, operation, device.name, device)
     }
 
     private fun notifyConfigChange(operation: String, deviceName: String) {
-        val changeData = JsonObject()
-            .put("operation", operation)
-            .put("deviceName", deviceName)
-            .put("deviceType", DeviceConfig.DEVICE_TYPE_AGENT)
-        vertx.eventBus().request<JsonObject>(AgentExtension.ADDRESS_AGENT_CONFIG_CHANGED, changeData).onComplete {}
+        AgentExtension.publishConfigChange(vertx, operation, deviceName)
     }
 }

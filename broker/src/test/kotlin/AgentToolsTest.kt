@@ -1,6 +1,8 @@
 package at.rocworks
 
 import at.rocworks.agents.AgentTools
+import at.rocworks.data.BrokerMessage
+import at.rocworks.stores.MessageStoreMemory
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -9,13 +11,14 @@ class AgentToolsTest {
 
     @Test
     fun testPublishAllowedTopicsEmpty() {
-        // By default, empty allowedPublishTopics means ALL topics are allowed
+        // By default, ordinary application topics need no allowlist.
         val tools = AgentTools(
             archiveHandler = null,
             retainedStore = null,
             agentClientId = "test-agent-client",
             agentName = "test-agent",
-            allowedPublishTopics = emptyList()
+            allowedPublishTopics = emptyList(),
+            messagePublisher = { true }
         )
 
         val result1 = tools.publishMessage("sensors/temp/1", "23.5")
@@ -38,7 +41,8 @@ class AgentToolsTest {
             retainedStore = null,
             agentClientId = "test-agent-client",
             agentName = "test-agent",
-            allowedPublishTopics = allowedPatterns
+            allowedPublishTopics = allowedPatterns,
+            messagePublisher = { true }
         )
 
         // Exact match
@@ -63,6 +67,70 @@ class AgentToolsTest {
         val reject3 = tools.publishMessage("status/other", "OK")
         assertTrue(reject3.contains("Publish rejected"))
     }
+
+    @Test
+    fun rejectsInvalidTopicNamesBeforePublishing() {
+        val tools = publishingTools { error("invalid topic was published: ${it.topicName}") }
+        for (topic in listOf("", "sensors/+", "sensors/foo#", "sensor\u0000x", "\uD800", "é".repeat(32_768))) {
+            assertEquals("Publish rejected: invalid MQTT topic name.", tools.publishMessage(topic, "payload"))
+        }
+    }
+
+    @Test
+    fun reservedNamespacesRequireAnExplicitMatchingFilter() {
+        val a2a = "a2a/v1/default/default/discovery/peer"
+        val sys = "\$SYS/broker/test"
+        val defaults = publishingTools { error("unexpected publish to ${it.topicName}") }
+        for (topic in listOf(a2a, "a2a/v1", sys, "\$SYS")) {
+            assertTrue(defaults.publishMessage(topic, "{}").contains("reserved namespace"))
+        }
+
+        val published = mutableListOf<String>()
+        val tools = publishingTools(listOf("#", "a2a/+/#", "a2a/v1/default/default/custom/#", sys)) {
+            published.add(it.topicName)
+        }
+        assertTrue(tools.publishMessage(a2a, "{}").contains("reserved namespace"))
+        assertTrue(tools.publishMessage("\$SYS/broker/other", "{}").contains("reserved namespace"))
+        assertEquals("Published to $sys", tools.publishMessage(sys, "{}"))
+        val custom = "a2a/v1/default/default/custom/topic"
+        assertEquals("Published to $custom", tools.publishMessage(custom, "{}"))
+        assertEquals("Published to a2a/v10/demo", tools.publishMessage("a2a/v10/demo", "{}"))
+        assertEquals(listOf(sys, custom, "a2a/v10/demo"), published)
+    }
+
+    @Test
+    fun notesValidateExactKeysButKeepHierarchicalKeysAndSearchWildcards() {
+        val store = MessageStoreMemory("agent-notes-test")
+        val published = mutableListOf<BrokerMessage>()
+        val tools = AgentTools(null, store, "agent-test", "test", messagePublisher = published::add)
+        for (key in listOf("", " ", "/x", "x/", "x/#", "+", "bad\u0000key")) {
+            assertEquals("Invalid note key.", tools.saveNote(key, "value"))
+            assertEquals("Invalid note key.", tools.recallNote(key))
+            assertEquals("Invalid note key.", tools.deleteNote(key))
+        }
+        assertTrue(published.isEmpty())
+        assertEquals("Saved note 'decisions/heater'", tools.saveNote("decisions/heater", "on"))
+        val msg = published.single()
+        assertTrue(msg.isRetain)
+        assertEquals("a2a/v1/default/default/agents/test/memory/decisions/heater", msg.topicName)
+        store.addAll(listOf(msg))
+        assertEquals("on", tools.recallNote("decisions/heater"))
+        assertTrue(tools.searchNotes("decisions/#").contains("decisions/heater"))
+        assertEquals("Invalid note search pattern.", tools.searchNotes("#/outside"))
+        assertEquals("Deleted note 'decisions/heater'", tools.deleteNote("decisions/heater"))
+        assertTrue(published.last().isRetain && published.last().payload.isEmpty())
+    }
+
+    @Test
+    fun unavailableSessionHandlerDoesNotReportSuccess() {
+        val tools = AgentTools(null, null, "agent-test", "test")
+        assertTrue(tools.publishMessage("sensors/temp", "5").contains("session handler unavailable"))
+        assertTrue(tools.saveNote("key", "value").contains("session handler unavailable"))
+        assertTrue(tools.deleteNote("key").contains("session handler unavailable"))
+    }
+
+    private fun publishingTools(filters: List<String> = emptyList(), publish: (BrokerMessage) -> Boolean) =
+        AgentTools(null, null, "agent-test", "test", allowedPublishTopics = filters, messagePublisher = publish)
 
     @Test
     fun testInvokeAgentCircularDetection() {
