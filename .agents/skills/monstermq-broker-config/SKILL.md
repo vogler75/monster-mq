@@ -24,7 +24,7 @@ This skill provides instructions for configuring, deploying, operating, and trou
 
 ## Configuration File (`config.yaml`)
 
-The broker is configured via `config.yaml`. The single source of truth for all YAML settings, property types, and default values is the JSON Schema file at [`broker/yaml-json-schema.json`](file:///home/vogler/Workspace/monster-mq/broker/yaml-json-schema.json).
+The broker is configured via `config.yaml`. The single source of truth for all YAML settings, property types, and default values is the JSON Schema file at [`broker/yaml-json-schema.json`](../../../broker/yaml-json-schema.json).
 
 ### Core Structure Example
 
@@ -104,7 +104,7 @@ SQLite:
 
 # Message Archiving Groups
 ArchiveGroups:
-  - Name: "Default"           # Required for MCP Server & general topics
+  - Name: "Default"           # Used by MCP tools that default to this group
     TopicFilter: ["#"]
     StoreType: Postgres | CrateDB | MongoDB | Kafka
     RetainedStoreType: Postgres | CrateDB

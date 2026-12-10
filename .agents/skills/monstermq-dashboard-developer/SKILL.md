@@ -12,29 +12,33 @@ description: >
 
 # MonsterMQ Dashboard Development Skill
 
-This skill provides instructions, architecture guidelines, design rules, and code patterns for developing the MonsterMQ web dashboard (`dashboard/`).
+This skill provides instructions, architecture guidelines, design rules, and code patterns for developing the MonsterMQ web dashboard in the separate [monster-mq-dashboard](https://github.com/vogler75/monster-mq-dashboard) repository. Read that checkout’s `AGENTS.md` and `DESIGN.md` first.
 
 ---
 
 ## 1. Core Architecture & Development Setup
 
 - **Technology Stack**: Vanilla HTML5, CSS3, JavaScript (ES6+), Siemens iX Web Components (`@siemens/ix` v4.3+), Vite bundler.
-- **Root Directory**: `dashboard/`
-- **Output Directory**: `dashboard/dist/` (embedded into broker JAR at `broker/src/main/resources/dashboard/`).
+- **Checkout**: clone the dashboard one level above Core and link to it from the Core repo root:
+- **Output Directory**: `dist/` in the dashboard checkout. The Core build packages these assets.
 
 ```bash
+# First-time setup, from the Core repo root
+git clone https://github.com/vogler75/monster-mq-dashboard.git ../dashboard
+ln -s ../dashboard dashboard
+
 cd dashboard
 npm install
 npm run dev          # Starts Vite dev server on http://localhost:5173 (proxies /graphql to :4000)
-npm run build        # Builds production bundle to dashboard/dist/
+npm run build        # Builds production bundle to dist/
 ```
 
 > [!IMPORTANT]
-> Always edit dashboard source files in `dashboard/src/`, **NEVER** in `broker/src/main/resources/dashboard/`. Direct edits to `broker/src/main/resources/dashboard/` will be overwritten on build.
+> Always edit dashboard source files in the dashboard checkout’s `src/`, **NEVER** in `broker/src/main/resources/dashboard/`. Direct edits to `broker/src/main/resources/dashboard/` will be overwritten on build.
 
 ---
 
-## 2. Design System & Design Concept (`dashboard/DESIGN.md`)
+## 2. Design System & Design Concept (`DESIGN.md` in the dashboard checkout)
 
 ### The One Cardinal Rule
 **Pages MUST NOT redefine shared components in a local `<style>` block.**
@@ -163,7 +167,7 @@ const result = await window.graphqlClient.query(`
 
 ## 8. Summary Checklist for Dashboard Code Changes
 
-- [ ] Edits made in `dashboard/src/`, NOT in `broker/src/main/resources/dashboard/`.
+- [ ] Edits made in the dashboard checkout’s `src/`, NOT in `broker/src/main/resources/dashboard/`.
 - [ ] No local CSS redefinitions of shared components (`.data-table`, `.btn`, `.card`).
 - [ ] Used `window.ui` for alerts, confirmations, toasts, and loading indicators.
 - [ ] Used Siemens iX components (`<ix-button>`, `<ix-toggle>`, etc.) with valid iX icons.

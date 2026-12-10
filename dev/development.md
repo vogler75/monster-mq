@@ -9,6 +9,8 @@ This guide covers setting up a development environment, building MonsterMQ from 
 - **Java 21+** (OpenJDK or Oracle JDK)
 - **Maven 3.6+**
 - **Git**
+- **Python 3.9+** for `make.py`
+- **Node.js and npm** plus a [dashboard checkout](https://github.com/vogler75/monster-mq-dashboard) for builds that include the dashboard
 - **Docker** (optional, for testing)
 - **IDE** (IntelliJ IDEA recommended for Kotlin)
 
@@ -16,8 +18,8 @@ This guide covers setting up a development environment, building MonsterMQ from 
 
 ```bash
 # Clone repository
-git clone https://github.com/rocworks/monstermq.git
-cd monstermq
+git clone https://github.com/vogler75/monster-mq.git
+cd monster-mq
 
 # Build project
 cd broker
@@ -26,11 +28,9 @@ mvn clean install
 # Run tests
 mvn test
 
-# Run with development config
-java -cp "target/classes:target/dependencies/*" \
-  at.rocworks.MonsterKt \
-  -config ../example-config.yaml \
-  -log FINE
+# Run with development config (paths are relative to broker/)
+cd ..
+python make.py run -nk -- -config example-config.yaml -log FINE
 ```
 
 ## Building from Source
@@ -45,10 +45,10 @@ mvn clean package
 
 # Skip tests for faster build
 mvn clean package -DskipTests
-
-# Build with specific profile
-mvn clean package -Pproduction
 ```
+
+For the broker bundle including the dashboard, run `python make.py build --broker`
+from the repository root. See `python make.py help` for other commands.
 
 ## MQTT Bridging Terminology
 

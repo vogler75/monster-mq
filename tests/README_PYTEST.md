@@ -16,11 +16,11 @@
    # edit .env to match your broker
    ```
 
-3. **Ensure the broker is running:**
+3. **Ensure the broker is running:** In a separate terminal, from the repository root, start an existing build:
    ```bash
-   cd ../broker
-   ./run.sh
+   python make.py run -nk
    ```
+   See the [development guide](../dev/development.md) if you need to build it first.
 
 ## Running Tests
 
