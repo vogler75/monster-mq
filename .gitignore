@@ -46,3 +46,5 @@ tests/.env
 dist/
 setup/bin/
 setup/schema.json
+# Local symlink to the dashboard checkout
+/dashboard
