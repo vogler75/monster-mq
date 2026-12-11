@@ -129,6 +129,20 @@ class AgentToolsTest {
         assertTrue(tools.deleteNote("key").contains("session handler unavailable"))
     }
 
+    @Test
+    fun agentDiscoveryAndHealthUseTheInjectedRetainedStore() {
+        val store = MessageStoreMemory("agent-discovery-test")
+        val base = "a2a/v1/default/default"
+        store.addAll(listOf(
+            BrokerMessage("test", "$base/discovery/peer", "{\"name\":\"peer\",\"description\":\"test card\"}"),
+            BrokerMessage("test", "$base/agents/peer/health", "{\"status\":\"ready\"}")
+        ))
+        val tools = AgentTools(null, store, "agent-test", "test", subAgentsAllowAll = true)
+        assertTrue(tools.listAgents().contains("peer"))
+        assertTrue(tools.getAgentCard("peer").contains("test card"))
+        assertEquals("{\"status\":\"ready\"}", tools.getAgentHealth("peer"))
+    }
+
     private fun publishingTools(filters: List<String> = emptyList(), publish: (BrokerMessage) -> Boolean) =
         AgentTools(null, null, "agent-test", "test", allowedPublishTopics = filters, messagePublisher = publish)
 

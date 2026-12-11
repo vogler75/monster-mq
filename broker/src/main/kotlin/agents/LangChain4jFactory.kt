@@ -48,15 +48,39 @@ object LangChain4jFactory {
         val setTemperature: Boolean
     )
 
-    private fun configProviderKey(provider: String) = when (provider.lowercase()) {
-        "gemini" -> "Gemini"
-        "claude" -> "Claude"
-        "openai" -> "OpenAI"
-        "ollama" -> "Ollama"
-        "azure-openai" -> "AzureOpenAI"
-        "llamacpp" -> "LlamaCpp"
-        "openrouter" -> "OpenRouter"
-        else -> provider
+    private val configKeysByType = mapOf(
+        "gemini" to "Gemini",
+        "claude" to "Claude",
+        "openai" to "OpenAI",
+        "ollama" to "Ollama",
+        "azure-openai" to "AzureOpenAI",
+        "llamacpp" to "LlamaCpp",
+        "openrouter" to "OpenRouter"
+    )
+    private val typesByConfigKey = configKeysByType.entries.associate { (type, key) -> key to type }
+
+    internal fun providerTypeForConfigKey(key: String): String? = typesByConfigKey[key]
+
+    private fun configProviderKey(provider: String): String = configKeysByType[provider.lowercase()] ?: provider
+
+    /**
+     * Resolves a GenAiProviderConfig from config.yaml's GenAI.Providers section by name.
+     */
+    internal fun resolveConfigYamlProvider(name: String, globalConfig: JsonObject): GenAiProviderConfig? {
+        val providers = globalConfig.getJsonObject("GenAI", JsonObject())
+            .getJsonObject("Providers", JsonObject())
+        val section = providers.getJsonObject(name) ?: return null
+        val type = providerTypeForConfigKey(name) ?: name.lowercase()
+        return GenAiProviderConfig(
+            type = type,
+            model = section.getString("Model"),
+            apiKey = section.getString("ApiKey"),
+            endpoint = section.getString("Endpoint"),
+            serviceVersion = section.getString("ServiceVersion"),
+            baseUrl = section.getString("BaseUrl"),
+            temperature = section.getDouble("Temperature", 0.7),
+            maxTokens = section.getInteger("MaxTokens")
+        )
     }
 
     private fun resolveSettings(config: ChatModelConfig, globalConfig: JsonObject): ResolvedSettings {
@@ -345,16 +369,7 @@ object LangChain4jFactory {
 
         // 2. Per-provider key from GenAI.Providers section
         val providers = genAiConfig.getJsonObject("Providers", JsonObject())
-        val providerSection = when (provider.lowercase()) {
-            "gemini" -> providers.getJsonObject("Gemini", JsonObject())
-            "claude" -> providers.getJsonObject("Claude", JsonObject())
-            "openai" -> providers.getJsonObject("OpenAI", JsonObject())
-            "ollama" -> providers.getJsonObject("Ollama", JsonObject())
-            "azure-openai" -> providers.getJsonObject("AzureOpenAI", JsonObject())
-            "llamacpp" -> providers.getJsonObject("LlamaCpp", JsonObject())
-            "openrouter" -> providers.getJsonObject("OpenRouter", JsonObject())
-            else -> JsonObject()
-        }
+        val providerSection = configKeysByType[provider.lowercase()]?.let { providers.getJsonObject(it) } ?: JsonObject()
         val providerKey = if (provider.lowercase() == "ollama") {
             providerSection.getString("BaseUrl")
         } else if (provider.lowercase() == "llamacpp") {
@@ -391,15 +406,7 @@ object LangChain4jFactory {
             return "dummy-key"
         }
 
-        val configKey = when (provider.lowercase()) {
-            "gemini" -> "Gemini"
-            "claude" -> "Claude"
-            "openai" -> "OpenAI"
-            "azure-openai" -> "AzureOpenAI"
-            "llamacpp" -> "LlamaCpp"
-            "openrouter" -> "OpenRouter"
-            else -> provider
-        }
+        val configKey = configProviderKey(provider)
         throw IllegalArgumentException("No API key found for provider '$provider'. " +
             "Configure it in: agent config, GenAI.Providers.$configKey.ApiKey, or env ${envVarName ?: "variable"}")
     }
@@ -432,16 +439,7 @@ object LangChain4jFactory {
     fun resolveDefaultModel(provider: String, globalConfig: JsonObject): String? {
         val providerSection = globalConfig.getJsonObject("GenAI", JsonObject())
             .getJsonObject("Providers", JsonObject())
-        val section = when (provider.lowercase()) {
-            "gemini" -> providerSection.getJsonObject("Gemini", null)
-            "claude" -> providerSection.getJsonObject("Claude", null)
-            "openai" -> providerSection.getJsonObject("OpenAI", null)
-            "ollama" -> providerSection.getJsonObject("Ollama", null)
-            "azure-openai" -> providerSection.getJsonObject("AzureOpenAI", null)
-            "llamacpp" -> providerSection.getJsonObject("LlamaCpp", null)
-            "openrouter" -> providerSection.getJsonObject("OpenRouter", null)
-            else -> null
-        }
+        val section = configKeysByType[provider.lowercase()]?.let { providerSection.getJsonObject(it) }
         return section?.getString("Model") ?: section?.getString("Deployment")
     }
 

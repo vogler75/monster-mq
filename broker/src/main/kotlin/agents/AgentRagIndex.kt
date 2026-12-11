@@ -11,6 +11,7 @@ import dev.langchain4j.model.embedding.EmbeddingModel
 import dev.langchain4j.store.embedding.EmbeddingSearchRequest
 import dev.langchain4j.store.embedding.inmemory.InMemoryEmbeddingStore
 import io.vertx.core.json.JsonArray
+import io.vertx.core.json.JsonObject
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.logging.Logger
@@ -22,7 +23,7 @@ import java.util.logging.Logger
  *  - the current value of every topic in the last-value store that matches one of the configured topic filters
  *  - the archived history of these topics within the lookback window, in chunks of [HISTORY_CHUNK_ROWS] rows (CSV)
  *
- * Refreshes are incremental: every document has a stable key and a content hash, only new or changed
+ * Refreshes are incremental: every document has a stable key and cached content, only new or changed
  * documents are embedded, and documents that disappeared are removed. The vector store is in-memory
  * and rebuilt after a broker restart.
  */
@@ -33,8 +34,8 @@ class AgentRagIndex(
 ) {
     private val logger: Logger = Utils.getLogger(AgentRagIndex::class.java)
     private val store = InMemoryEmbeddingStore<TextSegment>()
-    // document key -> (content hash, embedding id)
-    private val indexed = HashMap<String, Pair<Int, String>>()
+    // document key -> (content, embedding id)
+    private val indexed = HashMap<String, Pair<String, String>>()
     private val refreshing = AtomicBoolean(false)
 
     data class Hit(val score: Double, val text: String, val topic: String?, val kind: String?)
@@ -44,6 +45,9 @@ class AgentRagIndex(
         const val MAX_HISTORY_ROWS_PER_TOPIC = 1000
         const val MAX_DOCUMENTS = 2000
         private const val EMBED_BATCH = 64
+        private const val HISTORY_BUCKET_MILLIS = 5 * 60 * 1000L
+        // LangChain4j relevance score (0..1), not raw cosine similarity.
+        private const val MIN_SEARCH_SCORE = 0.6
     }
 
     fun size(): Int = synchronized(indexed) { indexed.size }
@@ -85,8 +89,9 @@ class AgentRagIndex(
                     logger.fine { "Agent $agentName RAG: history for $topic failed: ${e.message}" }
                     continue
                 }
-                chunkHistory(topic, rows).forEachIndexed { i, text ->
-                    if (docs.size < MAX_DOCUMENTS) docs["history:$topic:$i"] = segment(text, topic, "history")
+                for ((key, document) in historyDocuments(topic, rows)) {
+                    if (docs.size >= MAX_DOCUMENTS) break
+                    docs[key] = document
                 }
             }
         }
@@ -96,28 +101,46 @@ class AgentRagIndex(
     private fun segment(text: String, topic: String, kind: String) =
         TextSegment.from(text, Metadata().put("topic", topic).put("kind", kind))
 
-    internal fun chunkHistory(topic: String, rows: JsonArray): List<String> {
-        if (rows.isEmpty) return emptyList()
-        val keys = rows.getJsonObject(0)?.fieldNames()?.toList() ?: return emptyList()
-        val header = keys.joinToString(",")
-        return (0 until rows.size()).chunked(HISTORY_CHUNK_ROWS).map { indices ->
-            val csv = indices.mapNotNull { rows.getJsonObject(it) }
-                .joinToString("\n") { row -> keys.joinToString(",") { row.getValue(it)?.toString() ?: "" } }
-            "History of topic $topic:\n$header\n$csv"
+    /** Boundaries depend on event time, not on the position of a row in a sliding query. */
+    internal fun historyDocuments(topic: String, rows: JsonArray): Map<String, TextSegment> {
+        val buckets = (0 until rows.size()).mapNotNull { i ->
+            val row = rows.getJsonObject(i) ?: return@mapNotNull null
+            val millis = timestampMillis(row) ?: return@mapNotNull null
+            millis to row
+        }.groupBy { (millis, _) -> Math.floorDiv(millis, HISTORY_BUCKET_MILLIS) }
+        val documents = LinkedHashMap<String, TextSegment>()
+        for (bucket in buckets.keys.sortedDescending()) {
+            // Oldest first within a bucket so appends don't shift its completed 20-row chunks.
+            val sortedRows = buckets.getValue(bucket).sortedWith(compareBy({ it.first }, { it.second.encode() }))
+            sortedRows.chunked(HISTORY_CHUNK_ROWS).forEachIndexed { i, chunk ->
+                val keys = chunk.flatMap { it.second.fieldNames() }.distinct().sorted()
+                val header = keys.joinToString(",", transform = ::csvCell)
+                val csv = chunk.joinToString("\n") { (_, row) -> keys.joinToString(",") { csvCell(row.getValue(it)) } }
+                documents["history:$topic:$bucket:$i"] = segment("History of topic $topic:\n$header\n$csv", topic, "history")
+            }
         }
+        return documents
+    }
+
+    private fun timestampMillis(row: JsonObject): Long? = when (val value = row.getValue("timestamp")) {
+        is Number -> value.toLong()
+        is String -> runCatching { Instant.parse(value).toEpochMilli() }.getOrNull()
+        else -> null
     }
 
     /** Synchronizes the vector store with the archive. Blocking; concurrent calls are skipped. */
-    fun refresh() {
+    fun refresh() = refresh(::collectDocuments)
+
+    internal fun refresh(collect: () -> Map<String, TextSegment>) {
         if (!refreshing.compareAndSet(false, true)) return
         try {
-            val docs = collectDocuments()
+            val docs = collect()
             val toEmbed = ArrayList<Pair<String, TextSegment>>()
             val stale = ArrayList<String>()
             synchronized(indexed) {
                 for ((key, segment) in docs) {
                     val existing = indexed[key]
-                    if (existing == null || existing.first != segment.text().hashCode()) toEmbed.add(key to segment)
+                    if (existing == null || existing.first != segment.text()) toEmbed.add(key to segment)
                 }
                 indexed.keys.filter { it !in docs }.forEach { key -> indexed.remove(key)?.let { stale.add(it.second) } }
             }
@@ -128,7 +151,7 @@ class AgentRagIndex(
                 batch.forEachIndexed { i, (key, segment) ->
                     val id = Utils.getUuid()
                     store.add(id, embeddings[i], segment)
-                    val replaced = synchronized(indexed) { indexed.put(key, segment.text().hashCode() to id) }
+                    val replaced = synchronized(indexed) { indexed.put(key, segment.text() to id) }
                     if (replaced != null) store.remove(replaced.second)
                 }
             }
@@ -146,6 +169,7 @@ class AgentRagIndex(
         val request = EmbeddingSearchRequest.builder()
             .queryEmbedding(queryEmbedding)
             .maxResults(maxResults.coerceIn(1, 50))
+            .minScore(MIN_SEARCH_SCORE)
             .build()
         return store.search(request).matches().mapNotNull { match ->
             val segment = match.embedded() ?: return@mapNotNull null
@@ -168,7 +192,7 @@ class AgentRagTools(
     ): String {
         val result = try {
             val hits = index.search(query, maxResults?.takeIf { it > 0 } ?: defaultMaxResults)
-            if (hits.isEmpty()) "No matching data found (the index may still be building)."
+            if (hits.isEmpty()) "No matching data found above the relevance threshold (the index may still be building)."
             else hits.joinToString("\n\n") { hit -> "[score=${"%.3f".format(hit.score)}]\n${hit.text}" }
         } catch (e: Exception) {
             "Error: semantic search failed: ${e.message}"

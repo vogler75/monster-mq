@@ -29,10 +29,10 @@ abstract class DatabaseConnection(
     private var retryTimerId: Long? = null
     protected var vertxInstance: Vertx? = null
 
-    fun start(vertx: Vertx, startPromise: Promise<Void>) {
+    fun start(vertx: Vertx, startPromise: Promise<Void>, retryOnFailure: Boolean = true) {
         this.vertxInstance = vertx
         this.isStopped = false
-        connect(vertx, startPromise)
+        connect(vertx, startPromise, retryOnFailure)
     }
 
     fun stop(): Future<Void> {
@@ -59,7 +59,7 @@ abstract class DatabaseConnection(
         return !isStopped && isConnected && connection != null
     }
 
-    private fun connect(vertx: Vertx, connectPromise: Promise<Void>) {
+    private fun connect(vertx: Vertx, connectPromise: Promise<Void>, retryOnFailure: Boolean = true) {
         if (isStopped) {
             isConnected = false
             connectPromise.tryFail("Database connection is stopped")
@@ -91,7 +91,9 @@ abstract class DatabaseConnection(
                         connectPromise.tryComplete()
                     } else {
                         isConnected = false
-                        if (!isStopped) {
+                        if (!retryOnFailure) {
+                            connectPromise.tryFail(result.cause())
+                        } else if (!isStopped) {
                             logger.warning("Connect failed! [${result.cause().message}] [${Utils.getCurrentFunctionName()}]")
                             retryTimerId = vertx.setTimer(defaultRetryWaitTime) {
                                 if (!isStopped) {

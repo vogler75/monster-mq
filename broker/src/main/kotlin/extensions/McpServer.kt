@@ -9,6 +9,7 @@ import at.rocworks.handlers.SessionHandler
 import at.rocworks.stores.IMessageStore
 
 import io.vertx.core.*
+import io.vertx.core.http.HttpMethod
 import io.vertx.core.http.HttpServerOptions
 import io.vertx.core.http.HttpServerResponse
 import io.vertx.core.json.JsonObject
@@ -20,14 +21,15 @@ import java.util.UUID
 /**
  * Streamable HTTP server for MCP (Message Control Protocol) handling.
  */
-class McpServer(
+class McpServer internal constructor(
     private val host: String,
     private val port: Int,
     private val retainedStore: IMessageStore,
     private val archiveHandler: ArchiveHandler,
     private val sessionHandler: SessionHandler,
     private val userManager: UserManager,
-    private val dataCatalogStore: at.rocworks.stores.IDataCatalogStore?
+    private val dataCatalogStore: at.rocworks.stores.IDataCatalogStore?,
+    private val agentCredentials: McpAgentCredentials = McpAgentCredentials.local
 ) : AbstractVerticle() {
     private val logger = Utils.getLogger(this::class.java)
 
@@ -41,6 +43,7 @@ class McpServer(
     // Companion object for constants
     companion object {
         private const val MCP_PATH = "/mcp"
+        private const val LOCAL_AGENT = "mcp.localAgent"
     }
 
     private var mcpHandler: McpHandler? = null
@@ -66,7 +69,7 @@ class McpServer(
             logger.fine("Post request received for MCP at path $MCP_PATH")
             val body = ctx.body().asJsonObject()
 
-            mcpHandler!!.handleRequest(body)
+            mcpHandler!!.handleRequest(body, localAgent = ctx.get<String>(LOCAL_AGENT) != null)
                 .onComplete { ar ->
                     if (ar.succeeded()) {
                         val result: JsonObject? = ar.result()
@@ -114,7 +117,7 @@ class McpServer(
         */
         // Get handler for MCP
         router.get(MCP_PATH).handler { ctx: RoutingContext ->
-            logger.fine("Get request received for MCP: " + (ctx.request().headers()).toString().replace("\n", " "))
+            logger.fine("Get request received for MCP")
             val response = ctx.response()
             response.putHeader("Content-Type", "text/event-stream")
                 .putHeader("Cache-Control", "no-cache")
@@ -221,15 +224,26 @@ class McpServer(
      * Otherwise, a valid JWT Bearer token is required.
      */
     private fun validateAuthentication(ctx: RoutingContext): Boolean {
-        // If user management is disabled, allow all requests
+        val token = JwtService.extractTokenFromHeader(ctx.request().getHeader("Authorization"))
+        if (token != null && McpAgentCredentials.isAgentToken(token)) {
+            // Look at the actual TCP peer, not request headers or forwarded addresses.
+            val peer = ctx.request().connection().remoteAddress().hostAddress()
+            val agent = if (peer == "127.0.0.1" && ctx.request().method() == HttpMethod.POST) {
+                agentCredentials.validate(token)
+            } else null
+            return if (agent != null) {
+                ctx.put(LOCAL_AGENT, agent)
+                true
+            } else {
+                ctx.response().setStatusCode(401).putHeader("WWW-Authenticate", "Bearer error=\"invalid_token\"").end()
+                false
+            }
+        }
+
         if (!userManager.isUserManagementEnabled()) {
             logger.fine("User management disabled, allowing MCP request")
             return true
         }
-
-        // Extract Authorization header
-        val authHeader = ctx.request().getHeader("Authorization")
-        val token = JwtService.extractTokenFromHeader(authHeader)
 
         if (token == null) {
             if (userManager.isAnonymousEnabled()) {

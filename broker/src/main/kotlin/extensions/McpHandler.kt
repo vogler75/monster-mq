@@ -31,6 +31,12 @@ class McpHandler(
 
     companion object {
         private const val DEFAULT_ARCHIVE_GROUP = "Default"
+        // Explicit allowlist: local agent credentials don't authorize writes or raw SQL.
+        private val LOCAL_AGENT_TOOLS = setOf(
+            "get-datacatalog-types", "get-datacatalog-instances", "get-datacatalog-relations",
+            "list-archive-groups", "find-topics-by-name", "find-topics-by-description", "get-topic-value",
+            "query-message-archive", "query-message-archive-aggregated"
+        )
 
         private const val JSONRPC_VERSION = "2.0"
         private const val PROTOCOL_VERSION = "2024-11-05"
@@ -148,7 +154,7 @@ class McpHandler(
             .put("openWorldHint", false)
     }
 
-    fun handleRequest(request: JsonObject): Future<JsonObject> {
+    fun handleRequest(request: JsonObject, localAgent: Boolean = false): Future<JsonObject> {
         val method = request.getString("method")
         val id = request.getValue("id")
         val params = (request.getValue("params") as? JsonObject) ?: JsonObject()
@@ -167,8 +173,8 @@ class McpHandler(
         try {
             val resultFuture = when (method) {
                 "initialize" -> Future.succeededFuture(handleInitialize(params))
-                "tools/list" -> Future.succeededFuture(handleListTools())
-                "tools/call" -> handleCallToolAsync(params)
+                "tools/list" -> Future.succeededFuture(handleListTools(localAgent))
+                "tools/call" -> handleCallToolAsync(params, localAgent)
                 "resources/list" -> Future.succeededFuture(handleListResources())
                 "resources/read" -> handleReadResource(params)
                 "prompts/list" -> Future.succeededFuture(handleListPrompts())
@@ -237,10 +243,11 @@ class McpHandler(
             .put("serverInfo", serverInfo)
     }
 
-    private fun handleListTools(): JsonObject {
+    private fun handleListTools(localAgent: Boolean): JsonObject {
         val toolsArray = JsonArray()
         // Sort tools by name for consistent ordering
         for (tool in tools.values.sortedBy { it.name }) {
+            if (localAgent && tool.name !in LOCAL_AGENT_TOOLS) continue
             val toolInfo = JsonObject()
                 .put("name", tool.name)
                 .put("description", tool.description)
@@ -305,13 +312,13 @@ class McpHandler(
         return Future.failedFuture(McpException(JSONRPC_INVALID_ARGUMENT, "Prompt not found: $name"))
     }
 
-    private fun handleCallToolAsync(params: JsonObject): Future<JsonObject> {
+    private fun handleCallToolAsync(params: JsonObject, localAgent: Boolean): Future<JsonObject> {
         val toolName = params.getString("name")
         val arguments = params.getJsonObject("arguments", JsonObject())
 
 
         val tool = tools[toolName]
-        if (tool == null) {
+        if (tool == null || (localAgent && toolName !in LOCAL_AGENT_TOOLS)) {
             return Future.failedFuture(McpException(JSONRPC_INVALID_ARGUMENT, "Tool not found: $toolName"))
         }
 

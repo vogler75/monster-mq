@@ -772,6 +772,17 @@
         }
       }
     },
+    "Agents": {
+      "type": "object",
+      "title": "Agent runtime settings",
+      "properties": {
+        "DebugMqttPayloads": {
+          "type": "boolean",
+          "default": false,
+          "description": "Publish full agent prompts, responses, and tool details on agent MQTT debug topics. May include sensitive data."
+        }
+      }
+    },
     "MCP": {
       "type": "object",
       "title": "Model Context Protocol (MCP) AI Server",

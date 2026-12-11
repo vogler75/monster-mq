@@ -4,6 +4,7 @@ import at.rocworks.Monster
 import at.rocworks.Features
 import at.rocworks.Utils
 import at.rocworks.agents.AgentConfig
+import at.rocworks.agents.LangChain4jFactory
 import at.rocworks.stores.DeviceConfig
 import at.rocworks.stores.IDeviceConfigStore
 import graphql.schema.DataFetcher
@@ -118,16 +119,7 @@ class AgentQueries(
                 return@DataFetcher emptyList()
             val providers = config.getJsonObject("GenAI")?.getJsonObject("Providers")
                 ?: return@DataFetcher emptyList()
-            val keyToProvider = mapOf(
-                "AzureOpenAI" to "azure-openai",
-                "Gemini"      to "gemini",
-                "Claude"      to "claude",
-                "OpenAI"      to "openai",
-                "Ollama"      to "ollama",
-                "LlamaCpp"    to "llamacpp",
-                "OpenRouter"  to "openrouter"
-            )
-            providers.fieldNames().mapNotNull { keyToProvider[it] }
+            providers.fieldNames().mapNotNull(LangChain4jFactory::providerTypeForConfigKey)
         }
     }
 

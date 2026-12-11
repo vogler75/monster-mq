@@ -49,9 +49,11 @@ class AgentMcpClientsTest {
                 eventLoop.runOnContext { lookup.complete(config) }
                 lookup.future()
             }
+            val unsupported = config.copy(name = "unsupported", config = config.config.copy().put("transport", "stdio"))
+            `when`(store.getDevice("unsupported")).thenReturn(Future.succeededFuture(unsupported))
             val result = Promise.promise<Int>()
             eventLoop.runOnContext {
-                AgentMcpClients.start(vertx, store, listOf("local-mcp"), null, "agent")
+                AgentMcpClients.start(vertx, store, listOf("local-mcp", "unsupported"), null, "agent")
                     .compose { clients -> AgentMcpClients.close(vertx, clients).map(clients.size) }
                     .onComplete(result)
             }

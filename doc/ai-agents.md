@@ -44,7 +44,7 @@ Agents are configured via the GraphQL API or dashboard. Key fields and runtime d
 | `cronPrompt` | String | null | Custom prompt for scheduled executions (CRON trigger) |
 | `outputTopics` | List | `[]` | Where responses are published (default: `a2a/v1/{org}/{site}/agents/{name}/response`) |
 | `stateEnabled` | Boolean | `true` | Keep the conversation memory across triggers and tasks. `false` starts every task with an empty memory (tasks with a `sessionId` always keep theirs) |
-| `persistMemory` | Boolean | `false` | Store chat memory in the configured database (`DefaultStoreType`: SQLite, Postgres, MongoDB) so it survives restarts; otherwise it is kept in memory |
+| `persistMemory` | Boolean | `false` | Store chat memory in the configured database (`ConfigStoreType`: SQLite, Postgres, MongoDB) so it survives restarts; otherwise it is kept in memory |
 | `streamingEnabled` | Boolean | `false` | Stream the answer token by token (see [Streaming](#streaming)) |
 | `maxCallDepth` | Int | `5` | Max nesting depth of agent-to-agent invocations; deeper calls and call cycles are rejected |
 | `allowedPublishTopics` | List | `[]` | Topic filters `publishMessage` may publish to (empty = all non-reserved topics) |
@@ -241,8 +241,9 @@ only and is never stored in the chat memory.
 With `ragEnabled`, the agent builds an embedding index of its archive group and gets the
 `semanticSearch` tool. The index contains the current value of every topic in the archive group's
 last-value store that matches `ragTopics`, and the archived history of these topics within
-`ragLookbackSeconds` in chunks of 20 rows (at most 2000 documents). The index is refreshed every
-`ragRefreshSeconds`; only new or changed documents are embedded again.
+`ragLookbackSeconds` in chunks of up to 20 rows within aligned five-minute buckets (at most 2,000
+documents). The index is refreshed every `ragRefreshSeconds`; unchanged chunks aren't embedded again,
+and expired documents are removed. Search omits matches with a LangChain4j relevance score below 0.6.
 
 The embedding model is created from `embeddingProvider`/`embeddingModel` (default: the agent's
 provider). API key, endpoint and API version of the agent's provider configuration are reused when the
@@ -257,7 +258,11 @@ Each agent keeps chat memory per session with a window of `memoryWindowSize` mes
 never cuts a tool call apart from its result. Messages on input topics, cron runs and the dashboard
 use the `default` session. A2A tasks with a `sessionId` use that session, so a caller can hold a
 multi-turn conversation; tasks without one share the `default` session when `stateEnabled` is true and
-start fresh otherwise. With `persistMemory` the sessions are stored in the broker database.
+start fresh otherwise. With `persistMemory` the sessions are stored in the broker database. Agents wait
+for persistence to initialize before accepting work. If the configured backend is unsupported, the
+broker warns that memory is volatile; if a supported backend fails initialization, the agent fails to
+start rather than silently dropping history. Deleting an agent from the running broker purges its
+stored sessions after its worker stops. Stopping or disabling an agent preserves them.
 
 ## Request Capacity
 
@@ -453,7 +458,11 @@ the built-in `publishMessage` tool when non-empty. Publishing under `a2a/v1` or
 `$SYS` requires a matching filter rooted in that namespace; a broad filter such
 as `#` does not grant access. Use the dedicated orchestration and note tools
 instead of granting generic access to internal topics. `timezone` controls scheduled
-execution; `conversationLogEnabled` enables full conversation logging. See
+execution. The MQTT `logs/llm` and `logs/tools` streams carry metadata by default. To expose full
+prompts and responses on `agents/<name>/debug/#` and the A2A `debug/#` topics and include tool arguments
+and results in MQTT logs, set `Agents.DebugMqttPayloads: true` in the broker's YAML config. Restrict access
+to these topics when debugging: payloads may contain sensitive data. Per-agent `conversationLogEnabled`
+enables full conversation logging to a local file independently of this setting. See
 [schema-agents.graphqls](../broker/src/main/resources/schema-agents.graphqls).
 
 ## MQTT Topic Structure
@@ -527,8 +536,8 @@ mutation {
 
 Agents can connect to MCP (Model Context Protocol) servers for additional tools:
 
-- **MonsterMQ MCP** (`useMonsterMqMcp: true`) - Connects to the broker's built-in MCP server with auto-generated JWT authentication. Provides topic discovery, archive queries, value retrieval, and SQL queries.
-- **External MCP Servers** (`mcpServers: ["server-name"]`) - Connects to MCP servers configured as devices in MonsterMQ. Uses Streamable HTTP transport.
+- **MonsterMQ MCP** (`useMonsterMqMcp: true`) - Connects to the broker's built-in MCP server over loopback with an automatically renewed, process-local credential. Provides read-only tools for topic discovery, structured archive queries, value retrieval, and data catalog reads. It does not grant broker admin access, write tools, or raw SQL access.
+- **External MCP Servers** (`mcpServers: ["server-name"]`) - Connects to MCP servers configured as devices in MonsterMQ. Set `transport` to `http` (Streamable HTTP). Unsupported transports are skipped with a warning.
 
 ## Message Processing Flow
 

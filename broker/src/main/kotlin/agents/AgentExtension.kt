@@ -13,14 +13,17 @@ import io.vertx.core.Verticle
 import io.vertx.core.Vertx
 import io.vertx.core.eventbus.MessageConsumer
 import io.vertx.core.json.JsonObject
+import java.time.Instant
+import java.util.concurrent.Callable
 
 /** Cluster-aware coordinator for agent deployments. All lifecycle state belongs to this verticle's context. */
 class AgentExtension internal constructor(
     private val nodeIdOverride: String?,
     private val storeOverride: IDeviceConfigStore?,
+    private val purgeHistory: (String, Instant, JsonObject, Vertx) -> Future<Void> = MonsterChatMemoryStore::purgeAgent,
     private val executorFactory: (DeviceConfig) -> Verticle
 ) : AbstractVerticle() {
-    constructor() : this(null, null, ::AgentExecutor)
+    constructor() : this(null, null, executorFactory = ::AgentExecutor)
 
     private val logger = Utils.getLogger(AgentExtension::class.java)
     private lateinit var deviceStore: IDeviceConfigStore
@@ -148,15 +151,35 @@ class AgentExtension internal constructor(
         val current = completion.future()
         changes[name] = current
         previous.transform { initialDeployments.future() }.compose {
-            if (stopping) Future.succeededFuture()
-            else undeployAgent(name).compose {
-                if (!stopping && device != null && shouldDeploy(device)) deployAgent(device)
-                else Future.succeededFuture()
+            when {
+                stopping -> Future.succeededFuture()
+                operation == "delete" -> handleDeletion(name)
+                else -> undeployAgent(name).compose {
+                    if (!stopping && device != null && shouldDeploy(device)) deployAgent(device)
+                    else Future.succeededFuture()
+                }
             }
         }.onComplete { result ->
             if (changes[name] === current) changes.remove(name)
             if (result.failed()) logger.warning("Agent $operation failed for $name: ${result.cause().message}")
             completion.handle(result)
+        }
+    }
+
+    private fun agentExists(name: String): Future<Boolean> =
+        vertx.executeBlocking(Callable { deviceStore.getDevice(name) }, false).compose { it }
+            .map { it?.type == DeviceConfig.DEVICE_TYPE_AGENT }
+
+    private fun handleDeletion(name: String): Future<Void> = agentExists(name).compose { exists ->
+        // A delayed notification must not tear down a newly created agent with the same name.
+        if (exists) return@compose Future.succeededFuture()
+        undeployAgent(name).compose {
+            // Every node drains its local executor before deleting rows, and checks for recreation again.
+            val cutoff = Instant.now()
+            agentExists(name).compose { recreated ->
+                if (recreated) Future.succeededFuture()
+                else purgeHistory(name, cutoff, context.config(), vertx)
+            }
         }
     }
 }

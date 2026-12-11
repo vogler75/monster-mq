@@ -36,12 +36,8 @@ import com.cronutils.model.CronType
 import com.cronutils.model.definition.CronDefinitionBuilder
 import com.cronutils.model.time.ExecutionTime
 import com.cronutils.parser.CronParser
-import java.nio.file.Files
-import java.nio.file.Paths
 import java.time.Instant
-import java.time.ZoneId
 import java.time.ZonedDateTime
-import java.time.format.DateTimeFormatter
 import java.util.concurrent.Callable
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
@@ -59,12 +55,18 @@ class AgentExecutor(
 ) : AbstractVerticle() {
 
     private val logger: Logger = Utils.getLogger(this::class.java)
+    private lateinit var mqttTelemetry: AgentMqttTelemetry
+    private val contextBuilder by lazy {
+        AgentContextBuilder(agentConfig, { Monster.getArchiveHandler()?.getDeployedArchiveGroups().orEmpty() },
+            Monster::getRetainedStore) { conversationLog?.contextSummary(it) }
+    }
 
     var agentConfig: AgentConfig = AgentConfig.fromJsonObject(deviceConfig.config)
     private var chatModel: ChatModel? = null
     private var streamingChatModel: StreamingChatModel? = null
     private var modelConfig: ChatModelConfig? = null
     private var decisionProvider: IDecisionProvider? = null
+    private var decisionModel = DEFAULT_DECISION_MODEL
     private var agentTools: AgentTools? = null
     private var aiService: AgentAiService? = null
     private var streamingAiService: AgentStreamingAiService? = null
@@ -88,8 +90,7 @@ class AgentExecutor(
     private var currentContextData: String? = null
     private var globalConfig: JsonObject? = null
     private var mcpToolProvider: McpToolProvider? = null
-    private var conversationLog: Logger? = null
-    private var conversationLogHandler: java.util.logging.FileHandler? = null
+    private var conversationLog: AgentConversationLog? = null
     private var llmWorkerExecutor: WorkerExecutor? = null
     private var workQueue: AgentWorkQueue? = null
 
@@ -103,7 +104,6 @@ class AgentExecutor(
     private fun a2aDiscoveryTopic() = "${a2aPrefix()}/discovery/$agentName"
     private fun a2aInboxTopic() = "${a2aAgentPrefix()}/inbox"
     private fun a2aStatusTopic(taskId: String) = "${a2aAgentPrefix()}/status/$taskId"
-    private fun a2aCancelTopic() = "${a2aAgentPrefix()}/cancel/+"
     private fun a2aAgentTopic(subtopic: String) = "${a2aAgentPrefix()}/$subtopic"
 
     private var cronTimerId: Long? = null
@@ -180,29 +180,16 @@ class AgentExecutor(
             logger.fine("Starting agent ${deviceConfig.name} (provider: ${agentConfig.providerName ?: agentConfig.provider}, trigger: ${agentConfig.triggerType})")
 
             globalConfig = vertx.orCreateContext.config()
+            mqttTelemetry = AgentMqttTelemetry(agentName, ::a2aAgentTopic,
+                globalConfig?.getJsonObject("Agents")?.getBoolean("DebugMqttPayloads", false) == true) { topic, payload ->
+                Monster.getSessionHandler()?.publishMessage(BrokerMessage(clientId, topic, payload))
+            }
             val worker = createLlmWorkerExecutor()
             llmWorkerExecutor = worker
             workQueue = AgentWorkQueue(worker) { busy -> publishHealthStatus(if (busy) "running" else "ready") }
 
-            // Initialize conversation log file if enabled
             if (agentConfig.conversationLogEnabled) {
-                try {
-                    val logDir = Paths.get("log", "agents")
-                    Files.createDirectories(logDir)
-                    val pattern = logDir.resolve("${deviceConfig.name}.log").toString()
-                    val handler = java.util.logging.FileHandler(pattern, 10 * 1024 * 1024, 10, true)
-                    handler.formatter = object : java.util.logging.Formatter() {
-                        override fun format(record: java.util.logging.LogRecord) = record.message
-                    }
-                    val log = Logger.getLogger("agent.conversation.${deviceConfig.name}")
-                    log.useParentHandlers = false
-                    log.addHandler(handler)
-                    conversationLog = log
-                    conversationLogHandler = handler
-                    logger.info("Conversation logging enabled for agent ${deviceConfig.name}: $pattern")
-                } catch (e: Exception) {
-                    logger.warning("Failed to open conversation log for agent ${deviceConfig.name}: ${e.message}")
-                }
+                conversationLog = AgentConversationLog.open(agentName)
             }
 
             // Create LLM model with logging listener
@@ -219,7 +206,7 @@ class AgentExecutor(
                                     GenAiProviderConfig.fromJsonObject(result.result()!!.config)
                                 } else {
                                     // Try config.yaml providers before falling back to direct config
-                                    resolveConfigYamlProvider(agentConfig.providerName!!, globalConfig!!)
+                                    LangChain4jFactory.resolveConfigYamlProvider(agentConfig.providerName!!, globalConfig!!)
                                 }
                                 if (isDecisionAgent(providerConfig)) {
                                     initDecisionProvider(providerConfig)
@@ -240,7 +227,7 @@ class AgentExecutor(
                         }
                 } else {
                     // No device store — try config.yaml providers
-                    val configProvider = resolveConfigYamlProvider(agentConfig.providerName!!, globalConfig!!)
+                    val configProvider = LangChain4jFactory.resolveConfigYamlProvider(agentConfig.providerName!!, globalConfig!!)
                     if (isDecisionAgent(configProvider)) {
                         initDecisionProvider(configProvider)
                     } else if (configProvider != null) {
@@ -297,36 +284,8 @@ class AgentExecutor(
         val apiKey = LangChain4jFactory.resolveApiKey(effectiveApiKey, effectiveProvider, globalConfig!!)
         val endpoint = agentConfig.endpoint ?: providerConfig?.endpoint
         decisionProvider = OpenRouterDecisionProvider(vertx, apiKey, endpoint)
-        logger.info("Agent ${deviceConfig.name} initialized OpenRouterDecisionProvider (model: ${agentConfig.model ?: providerConfig?.model ?: "typesafe/jev-1.13"})")
-    }
-
-    /**
-     * Resolves a GenAiProviderConfig from config.yaml's GenAI.Providers section by name.
-     */
-    private fun resolveConfigYamlProvider(name: String, globalConfig: JsonObject): GenAiProviderConfig? {
-        val providers = globalConfig.getJsonObject("GenAI", JsonObject())
-            .getJsonObject("Providers", JsonObject())
-        val section = providers.getJsonObject(name) ?: return null
-        val keyToType = mapOf(
-            "AzureOpenAI" to "azure-openai",
-            "Gemini"      to "gemini",
-            "Claude"      to "claude",
-            "OpenAI"      to "openai",
-            "Ollama"      to "ollama",
-            "LlamaCpp"    to "llamacpp",
-            "OpenRouter"  to "openrouter"
-        )
-        val type = keyToType[name] ?: name.lowercase()
-        return GenAiProviderConfig(
-            type = type,
-            model = section.getString("Model"),
-            apiKey = section.getString("ApiKey"),
-            endpoint = section.getString("Endpoint"),
-            serviceVersion = section.getString("ServiceVersion"),
-            baseUrl = section.getString("BaseUrl"),
-            temperature = section.getDouble("Temperature", 0.7),
-            maxTokens = section.getInteger("MaxTokens")
-        )
+        decisionModel = resolveDecisionModel(agentConfig.model, providerConfig?.model)
+        logger.info("Agent ${deviceConfig.name} initialized OpenRouterDecisionProvider (model: $decisionModel)")
     }
 
     private fun doStart(startPromise: Promise<Void>) {
@@ -336,7 +295,7 @@ class AgentExecutor(
                 val archiveHandler = Monster.getArchiveHandler()
                 agentTools = AgentTools(
                     archiveHandler = archiveHandler,
-                    retainedStore = null,
+                    retainedStore = Monster.getRetainedStore(),
                     agentClientId = clientId,
                     agentName = deviceConfig.name,
                     a2aOrg = agentConfig.org,
@@ -386,6 +345,22 @@ class AgentExecutor(
     }
 
     private fun finishStart(startPromise: Promise<Void>) {
+        if (decisionProvider == null && agentConfig.persistMemory) {
+            val config = globalConfig ?: JsonObject()
+            MonsterChatMemoryStore.acquire(Monster.getConfigStoreType(config), config, vertx).onComplete { result ->
+                if (result.succeeded()) {
+                    chatMemoryStore = result.result()
+                    startAcceptingWork(startPromise)
+                } else {
+                    failStart(startPromise, result.cause())
+                }
+            }
+        } else {
+            startAcceptingWork(startPromise)
+        }
+    }
+
+    private fun startAcceptingWork(startPromise: Promise<Void>) {
         try {
             if (decisionProvider != null) {
                 logger.info("Agent $agentName running in DECISION mode (provider: ${decisionProvider?.providerName})")
@@ -482,15 +457,14 @@ class AgentExecutor(
         try {
             // Release chat memory (the persistent store is shared by all agents and ref-counted)
             synchronized(memories) { memories.clear() }
-            chatMemoryStore?.let {
+            val releasedMemory = chatMemoryStore?.let {
                 it.evictAgentFromCache(agentName)
-                MonsterChatMemoryStore.release(it)
-            }
+                MonsterChatMemoryStore.release(it, vertx)
+            } ?: Future.succeededFuture()
             chatMemoryStore = null
 
             // Close conversation log
-            try { conversationLogHandler?.close() } catch (_: Exception) {}
-            conversationLogHandler = null
+            conversationLog?.close()
             conversationLog = null
 
             // Close dedicated LLM worker executor
@@ -511,8 +485,8 @@ class AgentExecutor(
             val clients = mcpClients.toList()
             mcpClients.clear()
             mcpToolProvider = null
-            AgentMcpClients.close(vertx, clients).onComplete { result ->
-                if (result.failed()) logger.warning("Error closing MCP clients: ${result.cause().message}")
+            Future.join(releasedMemory, AgentMcpClients.close(vertx, clients)).onComplete { result ->
+                if (result.failed()) logger.warning("Error closing agent resources: ${result.cause().message}")
                 logger.info("Agent $agentName stopped")
                 stopPromise.tryComplete()
             }
@@ -525,16 +499,16 @@ class AgentExecutor(
 
     private fun setupEventBusConsumer() {
         val address = EventBusAddresses.Client.messages(clientId)
-        logger.info("Agent $agentName registering EventBus consumer at address: $address")
+        logger.fine("Agent $agentName registering EventBus consumer at address: $address")
         vertx.eventBus().consumer<Any>(address) { busMessage ->
             try {
                 when (val body = busMessage.body()) {
                     is BrokerMessage -> {
-                        logger.info("Agent $agentName received message on topic: ${body.topicName}")
+                        logger.fine("Agent $agentName received message on topic: ${body.topicName}")
                         handleMqttMessage(body)
                     }
                     is BulkClientMessage -> {
-                        logger.info("Agent $agentName received bulk message with ${body.messages.size} messages")
+                        logger.fine("Agent $agentName received bulk message with ${body.messages.size} messages")
                         body.messages.forEach { handleMqttMessage(it) }
                     }
                     else -> logger.warning("Unknown message type: ${body?.javaClass?.simpleName}")
@@ -546,10 +520,6 @@ class AgentExecutor(
     }
 
     private fun buildAiService() {
-        if (agentConfig.persistMemory && chatMemoryStore == null) {
-            val storeType = Monster.getConfigStoreType(globalConfig ?: JsonObject())
-            chatMemoryStore = MonsterChatMemoryStore.acquire(storeType, globalConfig ?: JsonObject(), vertx)
-        }
         synchronized(memories) { memories.clear() }
 
         if (agentConfig.ragEnabled && ragIndex == null) {
@@ -635,7 +605,7 @@ class AgentExecutor(
             .put("type", "llm-tool-request")
             .put("timestamp", Instant.now().toString())
             .put("tool", request.name())
-            .put("arguments", request.arguments())
+        if (mqttTelemetry.debugPayloads) log.put("arguments", request.arguments())
         publishToAgentTopic("logs/llm", log)
         writeToConversationLog { sb ->
             sb.append("  TOOL_REQUEST:\n")
@@ -654,7 +624,7 @@ class AgentExecutor(
             .put("timestamp", Instant.now().toString())
             .put("tool", request.name())
             .put("failed", execution.hasFailed())
-            .put("result", execution.result())
+        if (mqttTelemetry.debugPayloads) log.put("result", execution.result())
         publishToAgentTopic("logs/llm", log)
         writeToConversationLog { sb ->
             sb.append("  TOOL_RESULT:\n")
@@ -735,7 +705,7 @@ class AgentExecutor(
             if (intervalMs != null && intervalMs > 0) {
                 logger.fine("Agent ${deviceConfig.name} setting up periodic trigger: ${intervalMs}ms")
                 cronTimerId = vertx.setPeriodic(intervalMs) {
-                    executeAgent(AgentRequest(agentConfig.cronPrompt?.takeIf { it.isNotBlank() } ?: "It is ${toLocalTime(Instant.now())}. Execute your scheduled task.", "cron", TriggerContext(TriggerType.CRON)))
+                    executeAgent(AgentRequest(agentConfig.cronPrompt?.takeIf { it.isNotBlank() } ?: "It is ${contextBuilder.toLocalTime(Instant.now())}. Execute your scheduled task.", "cron", TriggerContext(TriggerType.CRON)))
                 }
             } else {
                 logger.warning("Agent ${deviceConfig.name} has CRON trigger but no cronExpression or cronIntervalMs")
@@ -750,7 +720,7 @@ class AgentExecutor(
             val delayMs = java.time.Duration.between(now, nextExecution.get()).toMillis()
             logger.fine("Agent ${deviceConfig.name} next cron execution at ${nextExecution.get()} (in ${delayMs}ms)")
             cronTimerId = vertx.setTimer(delayMs) {
-                executeAgent(AgentRequest(agentConfig.cronPrompt?.takeIf { it.isNotBlank() } ?: "It is ${toLocalTime(Instant.now())}. Execute your scheduled task.", "cron", TriggerContext(TriggerType.CRON)))
+                executeAgent(AgentRequest(agentConfig.cronPrompt?.takeIf { it.isNotBlank() } ?: "It is ${contextBuilder.toLocalTime(Instant.now())}. Execute your scheduled task.", "cron", TriggerContext(TriggerType.CRON)))
                 scheduleNextCronExecution(executionTime)
             }
         } else {
@@ -758,283 +728,8 @@ class AgentExecutor(
         }
     }
 
-    private fun buildTriggerContextBlock(triggerContext: TriggerContext?): String {
-        val triggerLines = mutableListOf<String>()
-        if (triggerContext != null) {
-            triggerLines.add("Triggered by: ${triggerContext.type}")
-            if (triggerContext.topicName != null) {
-                triggerLines.add("Triggering Topic: ${triggerContext.topicName}")
-            }
-            if (triggerContext.value != null) {
-                triggerLines.add("Triggering Value: ${triggerContext.value}")
-            }
-        } else {
-            triggerLines.add("Triggered by: MANUAL")
-        }
-
-        return if (triggerLines.isNotEmpty()) {
-            "--- Trigger Context ---\n" + triggerLines.joinToString("\n") + "\n--- End Trigger Context ---\n\n"
-        } else {
-            ""
-        }
-    }
-
-    private fun buildContextData(triggerContext: TriggerContext? = null): String {
-        val triggerBlock = buildTriggerContextBlock(triggerContext)
-        val sections = mutableListOf<ContextBudget.Section>()
-        val contextLogLines = mutableListOf<String>()  // Summary for conversation log
-        // Without a token budget a line limit protects the LLM from huge contexts;
-        // with a budget more data may be fetched because it is truncated afterwards.
-        val maxLines = if (agentConfig.contextMaxTokens > 0) 5000 else 500
-        var lineCount = 0
-
-        // Fetch from archive last-value stores
-        if (agentConfig.contextLastvalTopics.isNotEmpty()) {
-            val archiveGroups = Monster.getArchiveHandler()?.getDeployedArchiveGroups() ?: emptyMap()
-            for ((groupName, topicFilters) in agentConfig.contextLastvalTopics) {
-                val store = archiveGroups[groupName]?.lastValStore ?: continue
-                for (filter in topicFilters) {
-                    val lines = mutableListOf<String>()
-                    store.findMatchingMessages(filter) { msg ->
-                        val value = msg.getPayloadAsString()
-                        lines.add("[Archive:$groupName] ${msg.topicName} = $value (${toLocalTime(msg.time)})")
-                        lineCount++ < maxLines // safety limit
-                    }
-                    if (lines.isNotEmpty()) {
-                        sections.add(ContextBudget.Section(null, lines))
-                        contextLogLines.add("  LastValue archive=$groupName filter=$filter -> ${lines.size} values")
-                    }
-                }
-            }
-        }
-
-        // Fetch retained messages
-        if (agentConfig.contextRetainedTopics.isNotEmpty()) {
-            val retainedStore = Monster.getRetainedStore()
-            if (retainedStore != null) {
-                for (filter in agentConfig.contextRetainedTopics) {
-                    val lines = mutableListOf<String>()
-                    retainedStore.findMatchingMessages(filter) { msg ->
-                        val value = msg.getPayloadAsString()
-                        lines.add("[Retained] ${msg.topicName} = $value")
-                        lineCount++ < maxLines
-                    }
-                    if (lines.isNotEmpty()) {
-                        sections.add(ContextBudget.Section(null, lines))
-                        contextLogLines.add("  Retained filter=$filter -> ${lines.size} values")
-                    }
-                }
-            }
-        }
-
-        // Fetch history data
-        if (agentConfig.contextHistoryQueries.isNotEmpty()) {
-            val archiveGroups = Monster.getArchiveHandler()?.getDeployedArchiveGroups() ?: emptyMap()
-            for (query in agentConfig.contextHistoryQueries) {
-                if (query.topics.isEmpty()) continue
-                val archiveGroup = archiveGroups[query.archiveGroup] ?: continue
-                val archiveStore = archiveGroup.archiveStore
-                if (archiveStore !is at.rocworks.stores.IMessageArchiveExtended) continue
-
-                val endTime = java.time.Instant.now()
-                val startTime = endTime.minusSeconds(query.lastSeconds.toLong())
-
-                if (query.isRaw()) {
-                    // Raw history: pass result directly to the LLM
-                    for (topic in query.topics) {
-                        try {
-                            val history = archiveStore.getHistory(topic, startTime, endTime, 500)
-                            if (history.size() > 0) {
-                                val title = "[History:${query.archiveGroup}:RAW] $topic (last ${query.lastSeconds}s, ${history.size()} records):"
-                                contextLogLines.add("  History archive=${query.archiveGroup} mode=RAW topic=$topic range=${startTime}..${endTime} -> ${history.size()} rows")
-                                val csv = jsonArrayToCsv(history, query.decimals).lines()
-                                sections.add(ContextBudget.Section(title, csv, headLines = 1, keepTail = true))
-                                lineCount += csv.size
-                            }
-                        } catch (e: Exception) {
-                            logger.warning("Failed to fetch raw history for $topic in ${query.archiveGroup}: ${e.message}")
-                        }
-                    }
-                } else {
-                    // Aggregated history
-                    try {
-                        val result = archiveStore.getAggregatedHistory(
-                            topics = query.topics,
-                            startTime = startTime,
-                            endTime = endTime,
-                            intervalMinutes = query.intervalMinutes(),
-                            functions = listOf(query.function.uppercase()),
-                            fields = query.fields
-                        )
-                        val rows = result.getJsonArray("rows")
-                        val rowCount = rows?.size() ?: 0
-                        if (rowCount > 0) {
-                            val title = "[History:${query.archiveGroup}:${query.interval}:${query.function}] ${query.topics.joinToString(", ")} (last ${query.lastSeconds}s, $rowCount rows):"
-                            contextLogLines.add("  History archive=${query.archiveGroup} mode=${query.interval}:${query.function} topics=${query.topics.joinToString(",")} range=${startTime}..${endTime} -> $rowCount rows")
-                            val csv = columnarJsonToCsv(result, query.decimals).lines()
-                            sections.add(ContextBudget.Section(title, csv, headLines = 1, keepTail = true))
-                            lineCount += csv.size
-                        }
-                    } catch (e: Exception) {
-                        logger.warning("Failed to fetch aggregated history for ${query.topics} in ${query.archiveGroup}: ${e.message}")
-                    }
-                }
-                if (lineCount >= maxLines) break
-            }
-        }
-
-        val now = Instant.now().atZone(localZone)
-        val header = "--- Context Data (current time: ${now.format(localTimeFormatter)}, timezone: $localZone) ---"
-        val footer = "--- End Context Data ---"
-
-        // Apply the token budget; the trigger block, header and footer are never truncated
-        val fitted = if (agentConfig.contextMaxTokens > 0) {
-            val reserved = ContextBudget.estimateTokens(triggerBlock) + ContextBudget.estimateTokens(header) +
-                ContextBudget.estimateTokens(footer) + 2
-            val before = sections.sumOf { ContextBudget.sectionTokens(it) }
-            val result = ContextBudget.fit(sections, maxOf(0, agentConfig.contextMaxTokens - reserved))
-            val after = result.sumOf { ContextBudget.sectionTokens(it) }
-            if (after < before) contextLogLines.add("  Budget: ~$before tokens truncated to ~$after (contextMaxTokens=${agentConfig.contextMaxTokens})")
-            result
-        } else sections
-        val lines = ContextBudget.render(fitted)
-
-        // Write context fetch summary to conversation log
-        writeToConversationLog { sb ->
-            sb.append("  CONTEXT:\n")
-            sb.append("    timestamp: \"${Instant.now()}\"\n")
-            if (contextLogLines.isEmpty()) {
-                sb.append("    data: \"(no context data configured or returned)\"\n")
-            } else {
-                sb.append("    data: |\n")
-                val dataStr = contextLogLines.joinToString("\n")
-                sb.append(indent(dataStr, 6))
-                sb.append("\n")
-            }
-            sb.append("\n")
-        }
-
-        if (lines.isEmpty()) return triggerBlock.trimEnd()
-
-        val mainContext = "$header\n" +
-            lines.joinToString("\n") +
-            "\n$footer"
-
-        return if (triggerBlock.isNotBlank()) {
-            triggerBlock + mainContext
-        } else {
-            mainContext
-        }
-    }
-
-    /**
-     * Builds an immutable structured context snapshot as a JsonObject.
-     * Used by Jev and structured decision models as the 'state' input.
-     */
-    fun buildContextSnapshot(triggerContext: TriggerContext? = null, input: String? = null): JsonObject {
-        val state = JsonObject()
-
-        // 1. Trigger context
-        val triggerObj = JsonObject()
-        if (triggerContext?.topicName != null) {
-            triggerObj.put("topic", triggerContext.topicName)
-            val raw = triggerContext.value ?: input
-            if (raw != null) {
-                triggerObj.put("payload", parseJsonOrString(raw))
-            }
-        } else if (input != null) {
-            triggerObj.put("payload", parseJsonOrString(input))
-        }
-        if (!triggerObj.isEmpty) {
-            state.put("trigger", triggerObj)
-        }
-
-        // 2. Current context (LastVal)
-        if (agentConfig.contextLastvalTopics.isNotEmpty()) {
-            val currentObj = JsonObject()
-            val archiveGroups = Monster.getArchiveHandler()?.getDeployedArchiveGroups() ?: emptyMap()
-            for ((groupName, topicFilters) in agentConfig.contextLastvalTopics) {
-                val store = archiveGroups[groupName]?.lastValStore ?: continue
-                for (filter in topicFilters) {
-                    store.findMatchingMessages(filter) { msg ->
-                        currentObj.put(msg.topicName, parseJsonOrString(msg.getPayloadAsString()))
-                        currentObj.size() < 500
-                    }
-                }
-            }
-            state.put("current", currentObj)
-        }
-
-        // 3. Retained messages
-        if (agentConfig.contextRetainedTopics.isNotEmpty()) {
-            val retainedObj = JsonObject()
-            val retainedStore = Monster.getRetainedStore()
-            if (retainedStore != null) {
-                for (filter in agentConfig.contextRetainedTopics) {
-                    retainedStore.findMatchingMessages(filter) { msg ->
-                        retainedObj.put(msg.topicName, parseJsonOrString(msg.getPayloadAsString()))
-                        retainedObj.size() < 500
-                    }
-                }
-            }
-            state.put("retained", retainedObj)
-        }
-
-        // 4. Historical context
-        if (agentConfig.contextHistoryQueries.isNotEmpty()) {
-            val historyObj = JsonObject()
-            val archiveGroups = Monster.getArchiveHandler()?.getDeployedArchiveGroups() ?: emptyMap()
-            for (query in agentConfig.contextHistoryQueries) {
-                if (query.topics.isEmpty()) continue
-                val archiveGroup = archiveGroups[query.archiveGroup] ?: continue
-                val archiveStore = archiveGroup.archiveStore
-                if (archiveStore !is at.rocworks.stores.IMessageArchiveExtended) continue
-
-                val endTime = Instant.now()
-                val startTime = endTime.minusSeconds(query.lastSeconds.toLong())
-
-                if (query.isRaw()) {
-                    val rawObj = JsonObject()
-                    for (topic in query.topics) {
-                        try {
-                            val history = archiveStore.getHistory(topic, startTime, endTime, 500)
-                            rawObj.put(topic, history)
-                        } catch (e: Exception) {
-                            logger.warning("Failed to fetch raw history for $topic: ${e.message}")
-                        }
-                    }
-                    historyObj.put("${query.archiveGroup}:RAW", rawObj)
-                } else {
-                    try {
-                        val result = archiveStore.getAggregatedHistory(
-                            topics = query.topics,
-                            startTime = startTime,
-                            endTime = endTime,
-                            intervalMinutes = query.intervalMinutes(),
-                            functions = listOf(query.function.uppercase()),
-                            fields = query.fields
-                        )
-                        historyObj.put("${query.archiveGroup}:${query.interval}:${query.function}", result)
-                    } catch (e: Exception) {
-                        logger.warning("Failed to fetch aggregated history for ${query.topics}: ${e.message}")
-                    }
-                }
-            }
-            state.put("history", historyObj)
-        }
-
-        return state
-    }
-
-    private fun parseJsonOrString(raw: String): Any {
-        val trimmed = raw.trim()
-        if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-            try { return JsonObject(trimmed) } catch (_: Exception) {}
-        } else if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
-            try { return JsonArray(trimmed) } catch (_: Exception) {}
-        }
-        return trimmed.toDoubleOrNull() ?: trimmed.toLongOrNull() ?: trimmed.toBooleanStrictOrNull() ?: raw
-    }
+    fun buildContextSnapshot(triggerContext: TriggerContext? = null, input: String? = null): JsonObject =
+        contextBuilder.buildContextSnapshot(triggerContext, input)
 
     fun extractDecisionQuestions(): JsonObject {
         val prompt = agentConfig.systemPrompt.trim()
@@ -1135,84 +830,12 @@ class AgentExecutor(
         )
     }
 
-    private val localZone: ZoneId by lazy {
-        agentConfig.timezone?.let {
-            try { ZoneId.of(it) } catch (_: Exception) { ZoneId.systemDefault() }
-        } ?: ZoneId.systemDefault()
-    }
-    private val localTimeFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ssXXX")
-
-    private fun toLocalTime(utcString: String): String {
-        return try {
-            val instant = Instant.parse(utcString)
-            instant.atZone(localZone).format(localTimeFormatter)
-        } catch (_: Exception) {
-            utcString
-        }
-    }
-
-    private fun toLocalTime(instant: Instant): String {
-        return instant.atZone(localZone).format(localTimeFormatter)
-    }
-
-    private fun formatValue(value: Any?, decimals: Int?): String {
-        if (value == null) return ""
-        if (decimals != null && value is Number) {
-            return "%.${decimals}f".format(value.toDouble())
-        }
-        val str = when (value) {
-            is io.vertx.core.json.JsonObject -> value.encode()
-            is io.vertx.core.json.JsonArray -> value.encode()
-            else -> value.toString()
-        }
-        // Convert UTC timestamps to local time
-        if (str.length > 18 && str[10] == 'T' && str.endsWith("Z")) {
-            return toLocalTime(str)
-        }
-        // Escape CSV if the value contains characters that would break column separation.
-        if (str.contains(',') || str.contains('"') || str.contains('\n') || str.contains('\r')) {
-            return "\"" + str.replace("\"", "\"\"") + "\""
-        }
-        return str
-    }
-
-    /**
-     * Convert a columnar JSON result ({"columns":[...], "rows":[[...],...]}) to CSV.
-     */
-    private fun columnarJsonToCsv(result: io.vertx.core.json.JsonObject, decimals: Int? = null): String {
-        val columns = result.getJsonArray("columns") ?: return ""
-        val rows = result.getJsonArray("rows") ?: return ""
-        val sb = StringBuilder()
-        sb.appendLine(columns.joinToString(","))
-        for (i in 0 until rows.size()) {
-            val row = rows.getJsonArray(i) ?: continue
-            sb.appendLine((0 until row.size()).joinToString(",") { formatValue(row.getValue(it), decimals) })
-        }
-        return sb.toString().trimEnd()
-    }
-
-    /**
-     * Convert a JsonArray of JsonObjects to CSV (using keys from the first object as headers).
-     */
-    private fun jsonArrayToCsv(array: io.vertx.core.json.JsonArray, decimals: Int? = null): String {
-        if (array.size() == 0) return ""
-        val first = array.getJsonObject(0) ?: return ""
-        val keys = first.fieldNames().toList()
-        val sb = StringBuilder()
-        sb.appendLine(keys.joinToString(","))
-        for (i in 0 until array.size()) {
-            val obj = array.getJsonObject(i) ?: continue
-            sb.appendLine(keys.joinToString(",") { formatValue(obj.getValue(it), decimals) })
-        }
-        return sb.toString().trimEnd()
-    }
-
     private fun handleMqttMessage(msg: BrokerMessage) {
         val inboxPrefix = a2aInboxTopic()
 
         // Log all inbox messages
         if (msg.topicName.startsWith(inboxPrefix)) {
-            logger.info("Agent $agentName inbox message [${msg.topicName}]: ${String(msg.payload, Charsets.UTF_8).take(500)}")
+            logger.fine { "Agent $agentName inbox message on ${msg.topicName}" }
         }
 
         // 1. Messages on inbox sub-topics (inbox/{taskId}) — data-driven routing
@@ -1224,7 +847,7 @@ class AgentExecutor(
                 // Late reply to a task that already timed out or was cancelled. Handling it as a new
                 // task would make the agents answer each other forever.
                 taskId in expiredTaskIds || isReplyPayload(msg) ->
-                    logger.info("Agent $agentName ignoring late reply for task $taskId")
+                    logger.fine("Agent $agentName ignoring late reply for task $taskId")
                 // New incoming task (from another agent or forwarded input)
                 else -> handleTaskMessage(msg)
             }
@@ -1303,10 +926,10 @@ class AgentExecutor(
         val future = awaitingFutures[taskId]
         if (future != null) {
             future.complete(collected)
-            logger.info("Agent $agentName completed synchronous wait for task $taskId from ${pending.targetAgent} (status=$status)")
+            logger.fine("Agent $agentName completed synchronous wait for task $taskId from ${pending.targetAgent} (status=$status)")
         } else {
             collectedResults.add(collected)
-            logger.info("Agent $agentName collected reply for task $taskId from ${pending.targetAgent} (status=$status, remaining=${pendingTasks.size})")
+            logger.fine("Agent $agentName collected reply for task $taskId from ${pending.targetAgent} (status=$status, remaining=${pendingTasks.size})")
 
             // When all pending tasks are resolved, resume with compiled results
             if (pendingTasks.isEmpty()) {
@@ -1416,7 +1039,7 @@ class AgentExecutor(
             // Plain-text payload: treat the whole payload as input, no reply
             if (taskJson == null) {
                 val taskId = Utils.getUuid()
-                logger.info("Agent ${deviceConfig.name} received plain-text task $taskId")
+                logger.fine("Agent ${deviceConfig.name} received plain-text task $taskId")
                 publishTaskStatus(taskId, "working")
                 val taskMessage = "[Task from external, taskId=$taskId]\n$payload"
                 val request = AgentRequest(taskMessage, "task:$taskId", TriggerContext(TriggerType.MANUAL),
@@ -1444,7 +1067,7 @@ class AgentExecutor(
             val callerAgent = taskJson.getString("callerAgent") ?: taskJson.getString("from") ?: "unknown"
             val sourceTopic = taskJson.getString("sourceTopic")
 
-            logger.info("Agent ${deviceConfig.name} received task $taskId from $callerAgent (replyTo=$replyTo)")
+            logger.fine("Agent ${deviceConfig.name} received task $taskId from $callerAgent (replyTo=$replyTo)")
 
             val callStack = taskJson.getJsonArray("callStack")?.mapNotNull { it?.toString() } ?: emptyList()
             // Optional conversation id: tasks with the same sessionId share one chat memory
@@ -1563,7 +1186,7 @@ class AgentExecutor(
                 llmCalls.incrementAndGet()
                 val state = buildContextSnapshot(triggerContext, userMessage)
                 val questions = extractDecisionQuestions()
-                val model = agentConfig.model?.takeIf { it.isNotBlank() } ?: "typesafe/jev-1.13"
+                val model = decisionModel
 
                 writeToConversationLog { sb ->
                     sb.append("  DECISION_REQUEST:\n")
@@ -1577,19 +1200,17 @@ class AgentExecutor(
                 }
 
                 val startTime = System.currentTimeMillis()
-                val debugInput = JsonObject()
-                    .put("model", model)
-                    .put("timestamp", Instant.now().toString())
-                    .put("questions", questions)
-                    .put("state", state)
-                publishDebug("input", debugInput)
+                mqttTelemetry.debug("input") {
+                    JsonObject().put("model", model).put("timestamp", Instant.now().toString())
+                        .put("questions", questions).put("state", state)
+                }
 
                 try {
                     val future = provider.decide(model, questions, state, agentConfig.taskTimeoutSeconds)
                     val responseJson = future.get(agentConfig.taskTimeoutSeconds + 5, TimeUnit.SECONDS)
                     val durationMs = System.currentTimeMillis() - startTime
 
-                    publishDebug("output", responseJson)
+                    mqttTelemetry.debug("output") { responseJson }
 
                     writeToConversationLog { sb ->
                         sb.append("  DECISION_RESPONSE:\n")
@@ -1604,11 +1225,10 @@ class AgentExecutor(
                 } catch (e: Exception) {
                     val durationMs = System.currentTimeMillis() - startTime
                     val cause = e.cause ?: e
-                    val debugError = JsonObject()
-                        .put("timestamp", Instant.now().toString())
-                        .put("durationMs", durationMs)
-                        .put("error", cause.message)
-                    publishDebug("error", debugError)
+                    mqttTelemetry.debug("error") {
+                        JsonObject().put("timestamp", Instant.now().toString())
+                            .put("durationMs", durationMs).put("error", cause.message)
+                    }
 
                     writeToConversationLog { sb ->
                         sb.append("  DECISION_ERROR:\n")
@@ -1681,23 +1301,11 @@ class AgentExecutor(
                 llmCalls.incrementAndGet()
                 val sessionId = request.sessionId ?: DEFAULT_SESSION
                 if (request.freshMemory) memoryFor(sessionId).clear()
-                currentContextData = buildContextData(request.triggerContext).takeIf { it.isNotBlank() }
-                val outcome = try {
-                    invokeLlm(sessionId, request)
-                } catch (e: Exception) {
-                    // Providers such as Gemini reject invalid message ordering in the chat history.
-                    // Clear this session's memory (including the persisted copy) and retry once.
-                    val fullErrorMessage = generateSequence(e as Throwable?) { it.cause }.joinToString(" | ") { it.message ?: "" }
-                    if (fullErrorMessage.contains("function call turn") ||
-                        fullErrorMessage.contains("function response turn") ||
-                        fullErrorMessage.contains("INVALID_ARGUMENT")) {
-                        logger.warning("Agent ${deviceConfig.name} chat history invalid, clearing session '$sessionId' and retrying: ${e.message?.take(200)}")
-                        memoryFor(sessionId).clear()
-                        invokeLlm(sessionId, request)
-                    } else {
-                        throw e
-                    }
-                }
+                currentContextData = contextBuilder.buildContextData(request.triggerContext).takeIf { it.isNotBlank() }
+                val outcome = retryInvalidChatTurn(onInvalidTurn = { error ->
+                    logger.warning("Agent ${deviceConfig.name} chat history invalid, clearing session '$sessionId' and retrying: ${error.message?.take(200)}")
+                    memoryFor(sessionId).clear()
+                }) { invokeLlm(sessionId, request) }
                 success = true
                 outcome
             } finally {
@@ -1809,33 +1417,7 @@ class AgentExecutor(
         publishToAgentTopic("logs/errors", log)
     }
 
-    private fun publishToAgentTopic(subtopic: String, payload: JsonObject) {
-        val sessionHandler = Monster.getSessionHandler() ?: return
-        val msg = BrokerMessage(clientId, a2aAgentTopic(subtopic), payload.encode())
-        sessionHandler.publishMessage(msg)
-    }
-
-    private fun publishDebug(type: String, payload: String) {
-        val sessionHandler = Monster.getSessionHandler() ?: return
-        // 1. Direct agent debug topic e.g. agents/Agent0/debug/input
-        sessionHandler.publishMessage(BrokerMessage(clientId, "agents/$agentName/debug/$type", payload))
-        // 2. A2A hierarchical debug topic e.g. a2a/v1/default/default/agents/Agent0/debug/input
-        sessionHandler.publishMessage(BrokerMessage(clientId, a2aAgentTopic("debug/$type"), payload))
-    }
-
-    private fun publishDebug(type: String, payload: JsonObject) {
-        publishDebug(type, payload.encode())
-    }
-
-    private fun chatRequestMessagesToJson(request: ChatRequest, onlyLast: Boolean = false): JsonArray {
-        val messages = request.messages()
-        val list = if (onlyLast && messages.isNotEmpty()) listOf(messages.last()) else messages
-        return JsonArray(list.map { message ->
-            JsonObject()
-                .put("type", message.type()?.name ?: "UNKNOWN")
-                .put("content", message.toString())
-        })
-    }
+    private fun publishToAgentTopic(subtopic: String, payload: JsonObject) = mqttTelemetry.log(subtopic, payload)
 
     private fun createLlmListener(): ChatModelListener {
         return object : ChatModelListener {
@@ -1847,7 +1429,7 @@ class AgentExecutor(
                 // Only log all messages for the initial request (typically system + user message)
                 val onlyLast = messages.size > 2
 
-                logger.info(
+                logger.fine(
                     "Agent ${deviceConfig.name} LLM request: model=${request.parameters()?.modelName() ?: "default"}, " +
                         "messages=${messages.size}, tools=${request.parameters()?.toolSpecifications()?.size ?: 0}"
                 )
@@ -1856,20 +1438,19 @@ class AgentExecutor(
                     .put("timestamp", Instant.now().toString())
                     .put("model", request.parameters()?.modelName())
                     .put("messageCount", messages.size)
-                    .put("lastMessage", lastMessage?.toString())
-                    .put("messages", chatRequestMessagesToJson(request, onlyLast))
                     .put("toolCount", request.parameters()?.toolSpecifications()?.size ?: 0)
                 publishToAgentTopic("logs/llm", log)
 
-                // Publish to debug topic: agents/<agentName>/debug/input
-                val debugInput = JsonObject()
-                    .put("timestamp", Instant.now().toString())
-                    .put("model", request.parameters()?.modelName())
-                    .put("messages", chatRequestMessagesToJson(request, false))
-                if (request.parameters()?.toolSpecifications()?.isNotEmpty() == true) {
-                    debugInput.put("tools", JsonArray(request.parameters()!!.toolSpecifications().map { it.name() }))
+                mqttTelemetry.debug("input") {
+                    val payload = JsonObject().put("timestamp", Instant.now().toString())
+                        .put("model", request.parameters()?.modelName())
+                        .put("messages", JsonArray(messages.map { message ->
+                            JsonObject().put("type", message.type()?.name ?: "UNKNOWN").put("content", message.toString())
+                        }))
+                    val tools = request.parameters()?.toolSpecifications().orEmpty()
+                    if (tools.isNotEmpty()) payload.put("tools", JsonArray(tools.map { it.name() }))
+                    payload
                 }
-                publishDebug("input", debugInput)
 
                 // Write to conversation log file
                 writeToConversationLog { sb ->
@@ -1903,7 +1484,7 @@ class AgentExecutor(
                     it.totalTokenCount()?.let { n -> totalTokens.addAndGet(n.toLong()) }
                 }
 
-                logger.info(
+                logger.fine(
                     "Agent ${deviceConfig.name} LLM response: model=${metadata?.modelName() ?: "default"}, " +
                         "finish=${metadata?.finishReason()?.name ?: "unknown"}, " +
                         "textLength=${aiMessage.text()?.length ?: 0}, toolCalls=${aiMessage.toolExecutionRequests()?.size ?: 0}"
@@ -1917,31 +1498,24 @@ class AgentExecutor(
                     .put("outputTokens", tokenUsage?.outputTokenCount())
                     .put("totalTokens", tokenUsage?.totalTokenCount())
                     .put("hasToolCalls", aiMessage.hasToolExecutionRequests())
-                    .put("toolCalls", if (aiMessage.hasToolExecutionRequests()) {
-                        JsonArray(aiMessage.toolExecutionRequests().map { tc ->
-                            JsonObject().put("name", tc.name()).put("arguments", tc.arguments())
-                        })
-                    } else null)
-                    .put("text", aiMessage.text())
+                    .put("toolCallCount", aiMessage.toolExecutionRequests()?.size ?: 0)
+                    .put("textLength", aiMessage.text()?.length ?: 0)
                 publishToAgentTopic("logs/llm", log)
 
-                // Publish to debug topic: agents/<agentName>/debug/output
-                val debugOutput = JsonObject()
-                    .put("timestamp", Instant.now().toString())
-                    .put("model", metadata?.modelName())
-                    .put("text", aiMessage.text())
-                if (aiMessage.hasToolExecutionRequests()) {
-                    debugOutput.put("toolCalls", JsonArray(aiMessage.toolExecutionRequests().map { tc ->
-                        JsonObject().put("name", tc.name()).put("arguments", tc.arguments())
-                    }))
+                mqttTelemetry.debug("output") {
+                    val payload = JsonObject().put("timestamp", Instant.now().toString())
+                        .put("model", metadata?.modelName()).put("text", aiMessage.text())
+                    if (aiMessage.hasToolExecutionRequests()) {
+                        payload.put("toolCalls", JsonArray(aiMessage.toolExecutionRequests().map { tc ->
+                            JsonObject().put("name", tc.name()).put("arguments", tc.arguments())
+                        }))
+                    }
+                    if (tokenUsage != null) {
+                        payload.put("tokens", JsonObject().put("input", tokenUsage.inputTokenCount())
+                            .put("output", tokenUsage.outputTokenCount()).put("total", tokenUsage.totalTokenCount()))
+                    }
+                    payload
                 }
-                if (tokenUsage != null) {
-                    debugOutput.put("tokens", JsonObject()
-                        .put("input", tokenUsage.inputTokenCount())
-                        .put("output", tokenUsage.outputTokenCount())
-                        .put("total", tokenUsage.totalTokenCount()))
-                }
-                publishDebug("output", debugOutput)
 
                 // Write full response to log file
                 writeToConversationLog { sb ->
@@ -1977,14 +1551,12 @@ class AgentExecutor(
                 val log = JsonObject()
                     .put("type", "llm-error")
                     .put("timestamp", Instant.now().toString())
-                    .put("error", errorContext.error().message)
+                    .put("error", errorContext.error().javaClass.simpleName)
                 publishToAgentTopic("logs/llm", log)
 
-                // Publish to debug topic: agents/<agentName>/debug/error
-                val debugError = JsonObject()
-                    .put("timestamp", Instant.now().toString())
-                    .put("error", errorContext.error().message)
-                publishDebug("error", debugError)
+                mqttTelemetry.debug("error") {
+                    JsonObject().put("timestamp", Instant.now().toString()).put("error", errorContext.error().message)
+                }
 
                 // Write error to log file
                 writeToConversationLog { sb ->
@@ -2000,42 +1572,7 @@ class AgentExecutor(
     }
 
     private fun writeToConversationLog(block: (StringBuilder) -> Unit) {
-        val log = conversationLog ?: return
-        try {
-            val sb = StringBuilder()
-            block(sb)
-            log.info(sb.toString())
-        } catch (e: Exception) {
-            logger.warning("Failed to write conversation log for agent ${deviceConfig.name}: ${e.message}")
-        }
-    }
-
-    private fun indent(text: String, spaces: Int): String {
-        val indentStr = " ".repeat(spaces)
-        return text.lines().joinToString("\n") { line ->
-            if (line.isEmpty()) "" else "$indentStr$line"
-        }
-    }
-
-    private fun formatJsonAsYaml(jsonStr: String, spaces: Int): String {
-        return try {
-            val json = io.vertx.core.json.JsonObject(jsonStr)
-            val indentStr = " ".repeat(spaces)
-            json.map.entries.joinToString("\n") { (key, value) ->
-                val valStr = when (value) {
-                    is io.vertx.core.json.JsonObject -> value.encode()
-                    is io.vertx.core.json.JsonArray -> value.encode()
-                    else -> value?.toString() ?: "null"
-                }
-                if (valStr.contains("\n")) {
-                    "$indentStr$key: |\n" + indent(valStr, spaces + 2)
-                } else {
-                    "$indentStr$key: $valStr"
-                }
-            }
-        } catch (_: Exception) {
-            indent(jsonStr, spaces)
-        }
+        conversationLog?.write(block)
     }
 
     fun publishToolLog(toolName: String, arguments: String, result: String) {
@@ -2043,8 +1580,7 @@ class AgentExecutor(
             .put("type", "tool-call")
             .put("timestamp", Instant.now().toString())
             .put("tool", toolName)
-            .put("arguments", arguments.take(500))
-            .put("result", result.take(1000))
+        if (mqttTelemetry.debugPayloads) log.put("arguments", arguments.take(500)).put("result", result.take(1000))
         publishToAgentTopic("logs/tools", log)
     }
 

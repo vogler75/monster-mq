@@ -20,7 +20,7 @@ class AgentExtensionTest {
         val events = LinkedBlockingQueue<String>()
         try {
             for (node in listOf("node-1", "node-2")) {
-                vertx.deployVerticle(AgentExtension(node, emptyStore()) { device -> testAgent(events, node, device) }).awaitTest()
+                vertx.deployVerticle(AgentExtension(node, emptyStore(), { _, _, _, _ -> Future.succeededFuture() }) { device -> testAgent(events, node, device) }).awaitTest()
             }
             val initial = agent("demo", "*")
             AgentExtension.publishConfigChange(vertx, "add", initial.name, initial)
@@ -30,7 +30,7 @@ class AgentExtensionTest {
                 setOf(events.next(), events.next(), events.next()))
             AgentExtension.publishConfigChange(vertx, "delete", initial.name)
             assertEquals("stop:node-2:demo", events.next())
-            assertEquals(2, vertx.deploymentIDs().size)
+            vertx.awaitDeploymentCount(2)
         } finally {
             vertx.close().awaitTest()
         }
@@ -56,9 +56,32 @@ class AgentExtensionTest {
             assertEquals("start:local:other", events.next())
             started.complete()
             assertEquals(listOf("stop:local:demo", "start:local:demo", "stop:local:demo"), List(3) { events.next() })
-            assertEquals(2, vertx.deploymentIDs().size)
+            vertx.awaitDeploymentCount(2)
         } finally {
             started.tryComplete()
+            vertx.close().awaitTest()
+        }
+    }
+
+    @Test
+    fun deletionPurgesAfterStopEvenForAnAlreadyDisabledAgent() {
+        val vertx = Vertx.vertx()
+        val events = LinkedBlockingQueue<String>()
+        try {
+            val extension = AgentExtension("local", emptyStore(), { name, _, _, _ ->
+                events.add("purge:$name")
+                Future.succeededFuture()
+            }) { device -> testAgent(events, "local", device) }
+            vertx.deployVerticle(extension).awaitTest()
+            val demo = agent("demo", "local")
+            AgentExtension.publishConfigChange(vertx, "add", demo.name, demo)
+            assertEquals("start:local:demo", events.next())
+            AgentExtension.publishConfigChange(vertx, "delete", demo.name)
+            assertEquals("stop:local:demo", events.next())
+            assertEquals("purge:demo", events.next())
+            AgentExtension.publishConfigChange(vertx, "delete", "disabled")
+            assertEquals("purge:disabled", events.next())
+        } finally {
             vertx.close().awaitTest()
         }
     }
@@ -66,6 +89,7 @@ class AgentExtensionTest {
     private fun emptyStore(): IDeviceConfigStore = mock(IDeviceConfigStore::class.java).also {
         `when`(it.initialize()).thenReturn(Future.succeededFuture())
         `when`(it.getAllDevices()).thenReturn(Future.succeededFuture(emptyList()))
+        `when`(it.getDevice(anyString())).thenReturn(Future.succeededFuture<DeviceConfig?>(null))
         `when`(it.close()).thenReturn(Future.succeededFuture())
     }
 
@@ -80,6 +104,13 @@ class AgentExtensionTest {
 
             override fun stop() { events.add("stop:$node:${device.name}") }
         }
+
+    private fun Vertx.awaitDeploymentCount(expected: Int) {
+        // stop() records the event before Vert.x removes the completed deployment.
+        val deadline = System.nanoTime() + SECONDS.toNanos(5)
+        while (deploymentIDs().size != expected && System.nanoTime() < deadline) Thread.sleep(5)
+        assertEquals(expected, deploymentIDs().size)
+    }
 
     private fun LinkedBlockingQueue<String>.next(): String = checkNotNull(poll(5, SECONDS)) { "Missing lifecycle event" }
     private fun <T> Future<T>.awaitTest(): T = toCompletionStage().toCompletableFuture().get(5, SECONDS)

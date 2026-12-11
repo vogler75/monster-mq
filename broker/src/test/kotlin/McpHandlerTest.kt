@@ -1,6 +1,7 @@
 package at.rocworks.extensions
 
 import at.rocworks.Utils
+import at.rocworks.agents.AgentMcpClients
 import at.rocworks.auth.UserManager
 import at.rocworks.handlers.ArchiveHandler
 import at.rocworks.handlers.SessionHandler
@@ -20,6 +21,11 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
+import java.time.Clock
+import java.time.Instant
+import java.time.ZoneId
+import java.time.ZoneOffset
+import java.util.concurrent.atomic.AtomicReference
 import java.util.logging.Handler
 import java.util.logging.Level
 import java.util.logging.LogRecord
@@ -189,4 +195,55 @@ class McpHandlerTest {
         assertEquals(1, pingJson.getInteger("id"))
         assertNotNull(pingJson.getJsonObject("result"))
     }
+
+    @Test(timeout = 15_000)
+    fun `built-in agent MCP client keeps working across credential expiry without a user account`() {
+        val now = AtomicReference(Instant.now())
+        val clock = object : Clock() {
+            override fun getZone(): ZoneId = ZoneOffset.UTC
+            override fun withZone(zone: ZoneId): Clock = this
+            override fun instant(): Instant = now.get()
+        }
+        val credentials = McpAgentCredentials(clock)
+        val port = ServerSocket(0).use { it.localPort }
+        val userManager = Mockito.mock(UserManager::class.java)
+        Mockito.`when`(userManager.isUserManagementEnabled()).thenReturn(true)
+        vertx.deployVerticle(McpServer("127.0.0.1", port, retainedStore, archiveHandler,
+            Mockito.mock(SessionHandler::class.java), userManager, null, credentials))
+            .toCompletionStage().toCompletableFuture().get(6, TimeUnit.SECONDS)
+
+        val headers = credentials.headersFor("agent-test")
+        val firstHeader = headers().getValue("Authorization")
+        val clients = AgentMcpClients.start(vertx, null, emptyList(), port, "agent-test", credentials)
+            .toCompletionStage().toCompletableFuture().get(6, TimeUnit.SECONDS)
+        try {
+            val client = clients.single()
+            val tools = client.listTools().map { it.name() }
+            assertTrue("list-archive-groups" in tools)
+            assertFalse("set-topic-value" in tools)
+            assertFalse("query-message-archive-by-sql" in tools)
+
+            val http = HttpClient.newHttpClient()
+            fun call(header: String, tool: String): HttpResponse<String> {
+                val body = JsonObject().put("jsonrpc", "2.0").put("id", 1).put("method", "tools/call")
+                    .put("params", JsonObject().put("name", tool))
+                val request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/mcp"))
+                    .header("Content-Type", "application/json").header("Authorization", header)
+                    .POST(HttpRequest.BodyPublishers.ofString(body.encode())).build()
+                return http.send(request, HttpResponse.BodyHandlers.ofString())
+            }
+            val denied = call(firstHeader, "set-topic-value")
+            assertEquals(200, denied.statusCode())
+            assertEquals(McpHandler.JSONRPC_INVALID_ARGUMENT, JsonObject(denied.body()).getJsonObject("error").getInteger("code").toInt())
+            now.set(now.get().plusSeconds(86_401))
+            assertEquals(401, call(firstHeader, "list-archive-groups").statusCode())
+            val response = client.executeTool(dev.langchain4j.agent.tool.ToolExecutionRequest.builder()
+                .name("list-archive-groups").arguments("{}").build())
+            assertFalse(response.toString().contains("401"))
+            assertEquals(200, call(headers().getValue("Authorization"), "list-archive-groups").statusCode())
+        } finally {
+            AgentMcpClients.close(vertx, clients).toCompletionStage().toCompletableFuture().get(6, TimeUnit.SECONDS)
+        }
+    }
+
 }

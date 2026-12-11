@@ -10,6 +10,8 @@ data class McpServerConfig(
     val url: String,
     val transport: String = "http"  // "http" = streamable HTTP transport
 ) {
+    internal fun usesStreamableHttp(): Boolean = transport.lowercase() in setOf("http", "streamable-http")
+
     companion object {
         fun fromJsonObject(json: JsonObject): McpServerConfig {
             return McpServerConfig(

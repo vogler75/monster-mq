@@ -1,7 +1,7 @@
 package at.rocworks.agents
 
 import at.rocworks.Utils
-import at.rocworks.extensions.graphql.JwtService
+import at.rocworks.extensions.McpAgentCredentials
 import at.rocworks.stores.DeviceConfig
 import at.rocworks.stores.IDeviceConfigStore
 import dev.langchain4j.mcp.client.DefaultMcpClient
@@ -11,6 +11,7 @@ import io.vertx.core.Future
 import io.vertx.core.Vertx
 import java.util.concurrent.Callable
 import java.util.concurrent.TimeUnit
+import java.util.function.Supplier
 
 /** Resolve server configs asynchronously, then do blocking MCP handshakes on a worker. */
 internal object AgentMcpClients {
@@ -21,7 +22,8 @@ internal object AgentMcpClients {
         store: IDeviceConfigStore?,
         serverNames: List<String>,
         internalPort: Int?,
-        agentName: String
+        agentName: String,
+        credentials: McpAgentCredentials = McpAgentCredentials.local
     ): Future<List<McpClient>> {
         val lookups = if (store == null) emptyList() else serverNames.map { name -> lookup(vertx, store, name) }
         return Future.all(lookups).compose {
@@ -30,23 +32,30 @@ internal object AgentMcpClients {
             vertx.executeBlocking(Callable {
                 buildList {
                     if (internalPort != null) {
-                        connect("monstermq", "http://localhost:$internalPort/mcp") {
-                            // Keep the existing internal MCP authentication policy.
-                            customHeaders(mapOf("Authorization" to "Bearer ${JwtService.generateToken("agent-$agentName", true)}"))
+                        val headers = credentials.headersFor(agentName)
+                        connect("monstermq", "http://127.0.0.1:$internalPort/mcp") {
+                            followRedirects(false)
+                            customHeaders(Supplier { headers() })
                         }?.let(::add)
                     }
-                    for ((name, url) in external) connect(name, url)?.let(::add)
+                    for ((name, config) in external) {
+                        if (config.usesStreamableHttp()) {
+                            connect(name, config.url)?.let(::add)
+                        } else {
+                            logger.warning("MCP server '$name' has unsupported transport '${config.transport}'; use http (Streamable HTTP)")
+                        }
+                    }
                 }
             }, false)
         }
     }
 
-    private fun lookup(vertx: Vertx, store: IDeviceConfigStore, name: String): Future<Pair<String, String>?> {
+    private fun lookup(vertx: Vertx, store: IDeviceConfigStore, name: String): Future<Pair<String, McpServerConfig>?> {
         // Some config stores do JDBC/driver work before returning their Future.
         val device = vertx.executeBlocking(Callable { store.getDevice(name) }, false).compose { it }
         return device.timeout(5, TimeUnit.SECONDS).map { config ->
             if (config?.type == DeviceConfig.DEVICE_TYPE_MCP_SERVER) {
-                name to McpServerConfig.fromJsonObject(config.config).url
+                name to McpServerConfig.fromJsonObject(config.config)
             } else {
                 logger.warning("MCP server config not found: $name")
                 null

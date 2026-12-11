@@ -5,7 +5,6 @@ import at.rocworks.Monster
 import at.rocworks.Utils
 import at.rocworks.stores.DatabaseConnection
 import at.rocworks.stores.sqlite.SQLiteClient
-import at.rocworks.stores.sqlite.SQLiteDatabasePath
 import com.mongodb.client.MongoCollection
 import com.mongodb.client.model.Filters
 import com.mongodb.client.model.IndexOptions
@@ -22,8 +21,11 @@ import io.vertx.core.json.JsonArray
 import io.vertx.core.json.JsonObject
 import org.bson.Document
 import java.sql.Connection
+import java.sql.Timestamp
 import java.time.Instant
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.logging.Logger
 
 /**
@@ -34,6 +36,7 @@ interface IChatMemoryPersistence {
     fun loadMessages(agentName: String, sessionId: String): List<ChatMessage>?
     fun saveMessages(agentName: String, sessionId: String, messagesJson: String, messageCount: Int)
     fun deleteMessages(agentName: String, sessionId: String)
+    fun deleteAgentMessages(agentName: String, cutoff: Instant): Future<Void>
     fun close() {}
 }
 
@@ -56,6 +59,11 @@ class InMemoryChatMemoryPersistence : IChatMemoryPersistence {
 
     override fun deleteMessages(agentName: String, sessionId: String) {
         store.remove("$agentName:$sessionId")
+    }
+
+    override fun deleteAgentMessages(agentName: String, cutoff: Instant): Future<Void> {
+        store.keys.removeIf { MonsterChatMemoryStore.parseMemoryId(it).first == agentName }
+        return Future.succeededFuture()
     }
 }
 
@@ -111,15 +119,26 @@ class SqliteChatMemoryPersistence(
                 message_count = excluded.message_count,
                 updated_at = datetime('now')
         """.trimIndent()
-        sqliteClient.executeUpdate(sql, JsonArray().add(agentName).add(sessionId).add(messagesJson).add(messageCount))
-            .onFailure { e -> logger.warning("Error saving chat memory for $agentName:$sessionId: ${e.message}") }
+        updateOnWorker(sql, JsonArray().add(agentName).add(sessionId).add(messagesJson).add(messageCount), "$agentName:$sessionId")
     }
 
     override fun deleteMessages(agentName: String, sessionId: String) {
         val sql = "DELETE FROM agent_chat_memory WHERE agent_name = ? AND session_id = ?"
-        sqliteClient.executeUpdate(sql, JsonArray().add(agentName).add(sessionId))
-            .onFailure { e -> logger.warning("Error deleting chat memory for $agentName:$sessionId: ${e.message}") }
+        updateOnWorker(sql, JsonArray().add(agentName).add(sessionId), "$agentName:$sessionId")
     }
+
+    // ChatMemoryStore's synchronous calls run on the LLM worker. Await queued writes before it drains.
+    private fun updateOnWorker(sql: String, params: JsonArray, session: String) {
+        try {
+            sqliteClient.executeUpdate(sql, params).toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS)
+        } catch (e: Exception) {
+            logger.warning("Error updating chat memory for $session: ${e.message}")
+        }
+    }
+
+    override fun deleteAgentMessages(agentName: String, cutoff: Instant): Future<Void> =
+        sqliteClient.executeUpdate("DELETE FROM agent_chat_memory WHERE agent_name = ? AND updated_at <= datetime(?)",
+            JsonArray().add(agentName).add(cutoff.toString())).mapEmpty()
 }
 
 /**
@@ -162,7 +181,7 @@ class PostgresChatMemoryPersistence(
     override fun init(vertx: Vertx?): Future<Boolean> {
         val promise = Promise.promise<Void>()
         val v = vertx ?: Monster.getVertx() ?: return Future.succeededFuture(false)
-        start(v, promise)
+        start(v, promise, retryOnFailure = false)
         return promise.future().map { true }
     }
 
@@ -221,6 +240,16 @@ class PostgresChatMemoryPersistence(
         } catch (e: Exception) {
             logger.warning("Error deleting Postgres chat memory for $agentName:$sessionId: ${e.message}")
         }
+    }
+
+    override fun deleteAgentMessages(agentName: String, cutoff: Instant): Future<Void> = synchronized(this) {
+        val conn = checkNotNull(connection) { "PostgreSQL chat memory connection is not available" }
+        conn.prepareStatement("DELETE FROM $tableName WHERE agent_name = ? AND updated_at <= ?").use { stmt ->
+            stmt.setString(1, agentName)
+            stmt.setTimestamp(2, Timestamp.from(cutoff))
+            stmt.executeUpdate()
+        }
+        Future.succeededFuture()
     }
 
     override fun close() {
@@ -290,6 +319,12 @@ class MongoChatMemoryPersistence(
         } catch (e: Exception) {
             logger.warning("Error deleting Mongo chat memory for $agentName:$sessionId: ${e.message}")
         }
+    }
+
+    override fun deleteAgentMessages(agentName: String, cutoff: Instant): Future<Void> {
+        checkNotNull(collection) { "MongoDB chat memory collection is not available" }
+            .deleteMany(Filters.and(Filters.eq("agent_name", agentName), Filters.lte("updated_at", cutoff)))
+        return Future.succeededFuture()
     }
 
     override fun close() {
@@ -365,6 +400,12 @@ class MonsterChatMemoryStore(
         cache.keys.removeIf { it.startsWith("$agentName:") }
     }
 
+    fun deleteAgentMessages(agentName: String, cutoff: Instant, vertx: Vertx): Future<Void> {
+        evictAgentFromCache(agentName)
+        val backend = persistence ?: return Future.succeededFuture()
+        return vertx.executeBlocking(Callable { backend.deleteAgentMessages(agentName, cutoff) }, false).compose { it }
+    }
+
     fun close() {
         cache.clear()
         persistence?.close()
@@ -373,32 +414,47 @@ class MonsterChatMemoryStore(
     companion object {
         private val logger: Logger = Utils.getLogger(MonsterChatMemoryStore::class.java)
         private val sharedLock = Any()
-        private var sharedInstance: MonsterChatMemoryStore? = null
+        private var sharedStore: Future<MonsterChatMemoryStore>? = null
         private var sharedRefCount = 0
 
-        /**
-         * Returns the process-wide store (created on first use). Every call must be paired with [release];
-         * the backing persistence is closed when the last agent releases it.
-         */
-        fun acquire(storeType: String?, config: JsonObject, vertx: Vertx): MonsterChatMemoryStore {
-            synchronized(sharedLock) {
-                val store = sharedInstance ?: create(storeType, config, vertx).also { sharedInstance = it }
+        /** Concurrent callers share initialization. No agent can use the store before it is ready. */
+        fun acquire(storeType: String?, config: JsonObject, vertx: Vertx): Future<MonsterChatMemoryStore> {
+            val context = vertx.orCreateContext
+            val ready = synchronized(sharedLock) {
+                val store = sharedStore ?: create(storeType, config, vertx).also { sharedStore = it }
                 sharedRefCount++
-                return store
+                store
             }
+            // Return to each requesting agent's context, not the context of the first acquisition.
+            val result = Promise.promise<MonsterChatMemoryStore>()
+            ready.onComplete { initialized ->
+                if (initialized.failed()) synchronized(sharedLock) {
+                    if (sharedStore === ready) {
+                        sharedStore = null
+                        sharedRefCount = 0
+                    }
+                }
+                context.runOnContext { result.handle(initialized) }
+            }
+            return result.future()
         }
 
-        fun release(store: MonsterChatMemoryStore) {
-            synchronized(sharedLock) {
-                if (store !== sharedInstance) return
-                sharedRefCount--
-                if (sharedRefCount <= 0) {
-                    sharedRefCount = 0
-                    sharedInstance = null
-                    store.close()
-                }
+        fun release(store: MonsterChatMemoryStore, vertx: Vertx): Future<Void> {
+            val close = synchronized(sharedLock) {
+                if (store !== sharedStore?.result()) return Future.succeededFuture()
+                if (--sharedRefCount == 0) {
+                    sharedStore = null
+                    true
+                } else false
             }
+            return if (close) vertx.executeBlocking(Callable { store.close() }, false).mapEmpty()
+            else Future.succeededFuture()
         }
+
+        internal fun purgeAgent(agentName: String, cutoff: Instant, config: JsonObject, vertx: Vertx): Future<Void> =
+            acquire(Monster.getConfigStoreType(config), config, vertx).compose { store ->
+                store.deleteAgentMessages(agentName, cutoff, vertx).eventually { release(store, vertx) }
+            }
 
         fun parseMemoryId(memoryId: String): Pair<String, String> {
             val parts = memoryId.split(":", limit = 2)
@@ -407,47 +463,59 @@ class MonsterChatMemoryStore(
             return Pair(agentName, sessionId)
         }
 
-        fun create(storeType: String?, config: JsonObject, vertx: Vertx): MonsterChatMemoryStore {
-            val persistence: IChatMemoryPersistence = when (storeType?.uppercase()) {
-                "SQLITE" -> {
-                    val sqliteConfig = config.getJsonObject("SQLite")
-                    val directory = sqliteConfig?.getString("Path", Const.SQLITE_DEFAULT_PATH) ?: Const.SQLITE_DEFAULT_PATH
-                    val dbPath = "$directory/monstermq.db"
-                    SqliteChatMemoryPersistence(vertx, dbPath)
-                }
-                "POSTGRES" -> {
-                    val postgresConfig = config.getJsonObject("Postgres")
-                    if (postgresConfig != null) {
-                        val url = postgresConfig.getString("Url")
-                        val user = postgresConfig.getString("User")
-                        val pass = postgresConfig.getString("Pass")
-                        val schema = postgresConfig.getString("Schema")
-                        if (url != null && user != null && pass != null) {
-                            PostgresChatMemoryPersistence(url, user, pass, schema)
-                        } else InMemoryChatMemoryPersistence()
-                    } else InMemoryChatMemoryPersistence()
-                }
-                "MONGODB" -> {
-                    val mongoConfig = config.getJsonObject("MongoDB")
-                    if (mongoConfig != null) {
-                        val uri = mongoConfig.getString("Url") ?: mongoConfig.getString("Uri")
-                        val database = mongoConfig.getString("Database")
-                        if (uri != null && database != null) {
-                            MongoChatMemoryPersistence(uri, database)
-                        } else InMemoryChatMemoryPersistence()
-                    } else InMemoryChatMemoryPersistence()
-                }
-                else -> InMemoryChatMemoryPersistence()
+        private fun persistenceFor(storeType: String?, config: JsonObject, vertx: Vertx): IChatMemoryPersistence? = when (storeType?.uppercase()) {
+            "SQLITE" -> {
+                val sqliteConfig = config.getJsonObject("SQLite")
+                val directory = sqliteConfig?.getString("Path", Const.SQLITE_DEFAULT_PATH) ?: Const.SQLITE_DEFAULT_PATH
+                val dbPath = "$directory/monstermq.db"
+                SqliteChatMemoryPersistence(vertx, dbPath)
             }
-
-            persistence.init(vertx).onComplete { result ->
-                if (result.failed() || result.result() != true) {
-                    logger.warning("Agent chat memory persistence (${storeType ?: "MEMORY"}) failed to initialize: ${result.cause()?.message ?: "not available"}; memory will not survive restarts")
-                } else {
-                    logger.info("Agent chat memory persistence initialized (${storeType ?: "MEMORY"})")
-                }
+            "POSTGRES" -> {
+                val postgresConfig = config.getJsonObject("Postgres")
+                if (postgresConfig != null) {
+                    val url = postgresConfig.getString("Url")
+                    val user = postgresConfig.getString("User")
+                    val pass = postgresConfig.getString("Pass")
+                    val schema = postgresConfig.getString("Schema")
+                    if (url != null && user != null && pass != null) {
+                        PostgresChatMemoryPersistence(url, user, pass, schema)
+                    } else null
+                } else null
             }
-            return MonsterChatMemoryStore(persistence)
+            "MONGODB" -> {
+                val mongoConfig = config.getJsonObject("MongoDB")
+                if (mongoConfig != null) {
+                    val uri = mongoConfig.getString("Url") ?: mongoConfig.getString("Uri")
+                    val database = mongoConfig.getString("Database")
+                    if (uri != null && database != null) {
+                        MongoChatMemoryPersistence(uri, database)
+                    } else null
+                } else null
+            }
+            else -> null
         }
+
+        fun create(storeType: String?, config: JsonObject, vertx: Vertx): Future<MonsterChatMemoryStore> {
+            val persistence = persistenceFor(storeType, config, vertx)
+            if (persistence == null) {
+                logger.warning("Agent chat memory persistence unavailable for ${storeType ?: "MEMORY"}; memory will not survive restarts")
+                return Future.succeededFuture(MonsterChatMemoryStore())
+            }
+            return initialize(persistence, vertx).onSuccess {
+                logger.info("Agent chat memory persistence initialized ($storeType)")
+            }
+        }
+
+        internal fun initialize(persistence: IChatMemoryPersistence, vertx: Vertx): Future<MonsterChatMemoryStore> =
+            vertx.executeBlocking(Callable { persistence.init(vertx) }, false)
+                .compose { it }
+                .map { ready ->
+                    check(ready) { "Could not initialize persistent chat memory" }
+                    MonsterChatMemoryStore(persistence)
+                }.recover { error ->
+                    vertx.executeBlocking(Callable { persistence.close() }, false).transform {
+                        Future.failedFuture(error)
+                    }
+                }
     }
 }

@@ -57,6 +57,8 @@ class AgentTools(
         private val RESERVED_PUBLISH_NAMESPACES = listOf("a2a/v1", "\$SYS")
     }
 
+    private fun retainedMessages() = retainedStore ?: Monster.getRetainedStore()
+
     private val logger: Logger = Utils.getLogger(AgentTools::class.java)
 
     private val nativeToolNames: Set<String> by lazy {
@@ -146,7 +148,7 @@ class AgentTools(
             val store = getArchiveGroups()[group]?.lastValStore
             if (store == null) return logTool("getTopicValues", "topics=$topics", "No LastValueStore for archive group '$group'")
 
-            logger.info("getTopicValues: resolved last-value store type = ${store.getType()} (${store.javaClass.name}) for group '$group'. getting values for topics: $topics")
+            logger.fine("getTopicValues: resolved last-value store type = ${store.getType()} (${store.javaClass.name}) for group '$group'. getting values for topics: $topics")
 
             val results = JsonArray()
             for (topic in topics.split(",").map { it.trim() }) {
@@ -177,7 +179,7 @@ class AgentTools(
             val store = getArchiveGroups()[group]?.lastValStore
             if (store == null) return logTool("findTopics", "pattern=$pattern", "No LastValueStore for archive group '$group'")
 
-            logger.info("findTopics: resolved last-value store type = ${store.getType()} (${store.javaClass.name}) for group '$group'. finding matching topics for pattern: $pattern")
+            logger.fine("findTopics: resolved last-value store type = ${store.getType()} (${store.javaClass.name}) for group '$group'. finding matching topics for pattern: $pattern")
 
             val results = JsonArray()
             var count = 0
@@ -213,7 +215,7 @@ class AgentTools(
             val endInstant = endTime?.let { Instant.parse(it) }
             val resolvedLimit = limit ?: 100
 
-            logger.info("queryHistory: resolved archive store type = ${store.getType()} (${store.javaClass.name}) for group '$group'. calling getHistory with: topic='$topic', startTime=$startInstant, endTime=$endInstant, limit=$resolvedLimit")
+            logger.fine("queryHistory: resolved archive store type = ${store.getType()} (${store.javaClass.name}) for group '$group'. calling getHistory with: topic='$topic', startTime=$startInstant, endTime=$endInstant, limit=$resolvedLimit")
 
             val r = store.getHistory(
                 topic = topic,
@@ -221,22 +223,7 @@ class AgentTools(
                 endTime = endInstant,
                 limit = resolvedLimit
             )
-            // Convert to CSV: more token-efficient for LLMs than JSON
-            val sb = StringBuilder()
-            sb.appendLine("topic,time,value")
-            for (i in 0 until r.size()) {
-                val row = r.getJsonObject(i) ?: continue
-                val topic_ = row.getString("topic") ?: ""
-                val ts = row.getValue("timestamp")
-                val time = if (ts is Number) Instant.ofEpochMilli(ts.toLong()).toString() else ts?.toString() ?: ""
-                val value = when (val p = row.getValue("payload")) {
-                    null -> row.getString("payload_base64")?.let { String(java.util.Base64.getDecoder().decode(it), Charsets.UTF_8) } ?: ""
-                    is String -> p
-                    else -> p.toString()
-                }
-                sb.appendLine("$topic_,$time,$value")
-            }
-            sb.toString().trimEnd()
+            historyToCsv(r)
         } catch (e: Exception) {
             logger.warning("queryHistory error: ${e.message}")
             "Error: ${e.message}"
@@ -275,7 +262,7 @@ class AgentTools(
     ): String {
         val topic = noteTopic(key) ?: return logTool("recallNote", "key=$key", "Invalid note key.")
         val result = try {
-            val store = retainedStore ?: Monster.getRetainedStore()
+            val store = retainedMessages()
             if (store == null) return logTool("recallNote", "key=$key", "No retained store available")
             val msg = store[topic]
             if (msg != null) {
@@ -299,7 +286,7 @@ class AgentTools(
             if (pattern.isBlank() || !MqttValidation.isValidTopicFilter(fullPattern)) {
                 return logTool("searchNotes", "pattern=$pattern", "Invalid note search pattern.")
             }
-            val store = retainedStore ?: Monster.getRetainedStore()
+            val store = retainedMessages()
             if (store == null) return logTool("searchNotes", "pattern=$pattern", "No retained store available")
             val results = JsonArray()
             var count = 0
@@ -348,7 +335,7 @@ class AgentTools(
     @Tool("List all available AI agents in the system. Returns their names, descriptions, skills, and current status.")
     fun listAgents(): String {
         val result = try {
-            val store = Monster.getRetainedStore()
+            val store = retainedMessages()
                 ?: return logTool("listAgents", "", "No retained store available")
             val agents = JsonArray()
             var count = 0
@@ -404,7 +391,7 @@ class AgentTools(
             if (!subAgentsAllowAll && subAgents.isNotEmpty() && targetAgent !in subAgents) {
                 return logTool("getAgentCard", "agent=$targetAgent", "Agent '$targetAgent' is not in this agent's sub-agents list. Available: $subAgents")
             }
-            val store = Monster.getRetainedStore()
+            val store = retainedMessages()
                 ?: return logTool("getAgentCard", "agent=$targetAgent", "No retained store available")
             val msg = store["a2a/v1/$a2aOrg/$a2aSite/discovery/$targetAgent"]
             if (msg != null) {
@@ -449,7 +436,7 @@ class AgentTools(
                 return logTool("invokeAgent", "target=$targetAgent", "Maximum agent call depth ($maxCallDepth) exceeded. Call stack: $callStack.")
             }
             if (visibleAgentTags.isNotEmpty()) {
-                val store = Monster.getRetainedStore()
+                val store = retainedMessages()
                     ?: return logTool("invokeAgent", "target=$targetAgent", "No retained store available to verify agent tags")
                 val discovery = store["a2a/v1/$a2aOrg/$a2aSite/discovery/$targetAgent"]
                     ?: return logTool("invokeAgent", "target=$targetAgent", "Agent '$targetAgent' has no discovery card and is not visible to this agent.")
@@ -519,7 +506,7 @@ class AgentTools(
         @P("The name of the agent to check") agentName: String
     ): String {
         val result = try {
-            val store = Monster.getRetainedStore()
+            val store = retainedMessages()
                 ?: return logTool("getAgentHealth", "agent=$agentName", "No retained store available")
             val msg = store["a2a/v1/$a2aOrg/$a2aSite/agents/$agentName/health"]
             if (msg != null) {

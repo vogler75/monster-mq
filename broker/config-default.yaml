@@ -40,6 +40,9 @@ GraphQL:
   Port: 4000
   Path: /graphql
 
+# Agents:
+#   DebugMqttPayloads: false  # Enable only for troubleshooting; payloads can contain sensitive data.
+
 MCP:
   Enabled: true
   Port: 3000
