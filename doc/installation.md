@@ -125,12 +125,14 @@ ls target/classes target/dependencies/
 
 ### Run from Source
 
+Run the Java commands from `broker/`. The SQLite command uses the shipped profile in `configs/`, which sets WebSocket port 8080. For the cluster command, save the cluster example below as `broker/config-hazelcast.yaml` and configure its shared database first. On Windows, separate Java classpath entries with `;`.
+
 ```bash
 # Show available options
 java -classpath "target/classes:target/dependencies/*" at.rocworks.MonsterKt -help
 
 # Run with SQLite (development)
-java -classpath "target/classes:target/dependencies/*" at.rocworks.MonsterKt -config config-sqlite.yaml
+java -classpath "target/classes:target/dependencies/*" at.rocworks.MonsterKt -config configs/config-sqlite.yaml
 
 # Run with clustering
 java -classpath "target/classes:target/dependencies/*" at.rocworks.MonsterKt -cluster -config config-hazelcast.yaml

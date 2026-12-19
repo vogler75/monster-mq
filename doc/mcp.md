@@ -11,16 +11,9 @@ MCP JSON-RPC over HTTP. The implementation is in
 MCP:
   Enabled: true
   Port: 3000
-
-# Needed for non-retained current values and historical queries in this example.
-ArchiveGroups:
-  - Name: Default
-    TopicFilter: ["sensors/#"]
-    LastValType: MEMORY
-    LastValRetention: "50k"
-    ArchiveType: SQLITE
-    ArchiveRetention: "7d"
 ```
+
+For historical queries, follow the [storage walkthrough](manual/storage.md) to create `LabHistory`. Publish samples on `lab/oven1/temperature` after deployment and pass `"archiveGroup": "LabHistory"` to archive-aware tools. For sensor topics, configure a group matching `sensors/#`. The initial `Default` group keeps current values in memory and has no history.
 
 An archive group named `Default` is not a startup requirement. It is the default
 selection for archive-aware tools when `archiveGroup` is omitted. Select another

@@ -20,16 +20,7 @@ Features:
   GenAi: true
 ```
 
-2. **Archive Group with LastValueStore** - The analysis reads current topic values from a LastValueStore:
-
-```yaml
-ArchiveGroups:
-  - Name: Default
-    TopicFilter: ["#"]
-    LastValType: MEMORY
-    LastValRetention: "50k"
-    ArchiveType: NONE
-```
+2. **Last values**. Verify that `Default` is deployed and covers the topics you want to analyze. A fresh database-backed installation uses `#` and in-memory last values. Publish new samples after startup and check them in the [storage walkthrough](manual/storage.md). History is optional.
 
 ## Using the Feature
 

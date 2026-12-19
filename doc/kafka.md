@@ -115,7 +115,7 @@ When using DEFAULT (JSON fallback) or JSON format, the following fields are reco
 
 The Kafka Client bridge exposes lightweight runtime throughput metrics via GraphQL.
 
-Schema types:
+The following schema excerpt shows the metrics fields. Use the queries below to retrieve samples.
 
 ```graphql
 type KafkaClientMetrics {

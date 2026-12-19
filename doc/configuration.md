@@ -97,10 +97,10 @@ MqttTcpServer:
 ```
 
 There is no parsed top-level `Mqtt` capability block. CONNACK advertises retained
-messages and wildcard subscriptions as available, topic alias maximum 10, and
-shared subscriptions and subscription identifiers as unavailable. Maximum QoS is
-omitted, allowing QoS 2. The advertised maximum packet size is 268435455 bytes;
-the listener's `MaxMessageSizeKb` still limits accepted messages. Keep-alive is
+messages, wildcard subscriptions and subscription identifiers as available.
+The topic alias maximum is 10. Core rejects shared subscriptions. Maximum QoS
+is omitted, allowing QoS 2. The advertised maximum packet size follows
+`MqttTcpServer.MaxMessageSizeKb` (512 KiB by default). Keep-alive is
 negotiated from the client connection. See [MQTT 5](mqtt5.md).
 
 ## Store Selection
@@ -146,7 +146,7 @@ When enabled, the broker provisions the default `Admin` account on first start a
 
 `AclCheckOnSubscription` controls when ACL rules are evaluated:
 
-- **`true` (default):** ACL is checked at subscribe time against the topic filter. Wildcard subscriptions (e.g. `#` or `sensor/+/temp`) are rejected unless an ACL rule explicitly covers the filter. This is the most restrictive mode with zero per-message overhead.
+- **`true` (default)** checks the filter at subscribe time. For users with ACL rules, an allow rule must cover the requested filter. Delivery checks still apply to each concrete topic. See [ACL evaluation](acl.md).
 - **`false` (Mosquitto-compatible):** Wildcard subscriptions are accepted without ACL checks. Instead, ACL is checked at delivery time against each concrete message topic. Clients only receive messages on topics their ACL rules allow. Exact (non-wildcard) subscriptions are still checked at subscribe time for fast feedback.
 
 Example: A user with ACL rule `dummy/#` (canSubscribe=true):
@@ -248,22 +248,13 @@ Cluster mode is activated with the `-cluster` flag on the command line. Use `HAZ
 
 ## Archive Groups
 
-Archive groups can be seeded in the configuration file or managed through GraphQL. Each entry must at least include the group name, topic filter, and store types. Example:
+Manage groups through the dashboard, GraphQL or the [archive import workflow](archiving.md). Normal startup loads groups from the configuration store. Adding `ArchiveGroups` to broker YAML does not deploy them. With `ConfigStoreType: NONE`, startup skips group deployment.
 
-```yaml
-ArchiveGroups:
-  - Name: Default
-    TopicFilter: ["#"]
-    RetainedOnly: false
-    LastValType: POSTGRES
-    ArchiveType: POSTGRES
-```
-
-The parser validates that the required database sections exist for the selected store types (`broker/src/main/kotlin/handlers/ArchiveGroup.kt`).
+On a fresh database-backed configuration, `Default` covers `#` with in-memory last values and no history. Follow the [storage walkthrough](manual/storage.md) to create and verify a historical archive.
 
 ## Feature Flags
 
-All named feature flags default to **true**; individual services can still have separate disabled-by-default `Enabled` settings. Use the top-level `Features` key to selectively disable individual extensions on a node.
+`Features.VirtualTopicTrees` defaults to **false**. The other named flags default to **true**. Individual services can still have separate disabled-by-default `Enabled` settings. Use the top-level `Features` key to selectively disable individual extensions on a node.
 
 ```yaml
 Features:
@@ -284,7 +275,7 @@ Features:
   I3xClient: true
 ```
 
-Omitting a key is equivalent to `true`. To disable a feature, set it explicitly to `false`. GraphQL mutations for a disabled feature return an error response immediately; the extension's verticle is not deployed on that node at startup.
+Set a flag explicitly to `false` to disable that feature. Check service settings separately, especially for HMI. See the [service settings and full flag list](manual/yaml-services.md).
 
 ### Cluster behaviour
 

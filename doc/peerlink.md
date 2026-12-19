@@ -171,6 +171,9 @@ the SHA-256 of its public key, which each broker logs at startup
 (`spkiSha256`):
 
 ```yaml
+NodeId: broker-a
+PeerLink:
+  Enabled: true
   Tls: { Enabled: true, AutoGenerate: true, ClientAuth: REQUIRED }
   Peers:
     - NodeId: broker-b
@@ -182,11 +185,24 @@ the SHA-256 of its public key, which each broker logs at startup
 
 Edge forwards to central, central sends nothing back:
 
+Use a separate configuration on each host. Generate one secret with `openssl rand -base64 32` and replace the placeholder on both hosts.
+
 ```yaml
-# on edge broker-a
+NodeId: broker-a
+PeerLink:
+  Enabled: true
+  Tls: { Enabled: true, AutoGenerate: true }
+  SharedSecrets: ["<base64 of 32 random bytes, same on both hosts>"]
   Peers:
     - { NodeId: central, Serve: true }                  # central may pull from broker-a
-# on central
+```
+
+```yaml
+NodeId: central
+PeerLink:
+  Enabled: true
+  Tls: { Enabled: true, AutoGenerate: true }
+  SharedSecrets: ["<base64 of 32 random bytes, same on both hosts>"]
   Peers:
     - { NodeId: broker-a, Address: "broker-a:1890", Serve: false }   # central pulls, never serves
 ```

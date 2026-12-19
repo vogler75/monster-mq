@@ -1,6 +1,8 @@
-# MQTT v5.0
+# MonsterMQ Core · MQTT 5
 
 MonsterMQ accepts MQTT v5.0 and MQTT v3.1.1 clients on the same listeners. This page distinguishes implemented behavior from current limitations.
+
+See [first connection](manual/getting-started.md) and [session recovery](manual/mqtt.md) for transport setup and reconnect tests.
 
 ## Overview
 
@@ -42,7 +44,7 @@ MQTT v5.0 connection properties enable clients and servers to negotiate capabili
 **Supported Properties:**
 - **Session Expiry Interval** (17) — Control session persistence duration
 - **Receive Maximum** (33) — Flow control for QoS 1/2 messages (default: 100, max: 65535)
-- **Maximum Packet Size** (39) — Limit packet sizes (default: 268435455 bytes)
+- **Maximum Packet Size** (39) — The client's limit for packets it can receive from Core
 - **Topic Alias Maximum** (34) — Server announces support for topic aliases (default: 10)
 - **Request Response Information** (25) — Logged from CONNECT; the broker does not advertise a generated Response Information value
 
@@ -54,10 +56,10 @@ The server advertises capabilities and limits to clients during connection:
 - **Receive Maximum** (33) — `MqttTcpServer.ServerReceiveMaximum` (default 100)
 - **Maximum QoS** (36) — Omitted, allowing clients to use QoS 2
 - **Retain Available** (37) — Retained message support (1 = yes)
-- **Maximum Packet Size** (39) — Currently advertised as 268435455 bytes; the listener separately enforces `MaxMessageSizeKb`, so this advertisement is not the effective inbound limit
+- **Maximum Packet Size** (39) — Core advertises `MqttTcpServer.MaxMessageSizeKb` in bytes (524288 by default)
 - **Topic Alias Maximum** (34) — Number of aliases server supports (10)
 - **Wildcard Subscription Available** (40) — Wildcard support (1 = yes)
-- **Subscription Identifier Available** (41) — Sub ID support (0 = no)
+- **Subscription Identifier Available** (41) — Core supports subscription identifiers (1)
 - **Shared Subscription Available** (42) — Shared sub support (0 = no)
 - **Server Keep Alive** (19) — Echoes the endpoint keep-alive value when greater than zero
 
@@ -169,12 +171,16 @@ The application must subscribe to its response topic before publishing a request
 copy the correlation bytes into the response, and apply an application timeout.
 The broker forwards these properties; it does not execute the requested service.
 
+## Will Delay Interval
+
+Core reads property 24 from the MQTT 5 Will Properties. When a disconnect triggers the Will, the broker waits for the shorter of the Will Delay Interval and the Session Expiry Interval. With a zero session expiry the Will is immediate. Resuming the same session before the delay expires cancels the pending Will. Ending the session early causes the broker to publish the pending Will.
+
+To test this, subscribe from a second client. Set the publisher’s session expiry to 60 seconds and Will Delay to 10 seconds, then interrupt the connection without a normal DISCONNECT. Repeat with the same client ID and reconnect with Clean Start disabled within 10 seconds. Only the first interruption should produce a Will.
+
 ## Current limitations
 
-- **Enhanced authentication:** CONNECT authentication method/data are parsed and logged, but there is no complete AUTH packet challenge-response exchange. Use the supported username/password or certificate authentication described in [Security](security.md). SCRAM is not an available end-to-end authentication mode.
-- **Will delay:** delay scheduling exists, but the current CONNECT handling does not obtain the separate Will Properties correctly through the MQTT API. Do not rely on delayed wills or assume a dependency upgrade automatically completes support.
-- **Subscription identifiers and shared subscriptions:** CONNACK advertises both as unavailable.
-- **Capability negotiation:** the packet size advertisement differs from the configured listener limit, as described above.
+- **Enhanced authentication** is unsupported. Core rejects CONNECT with an Authentication Method using CONNACK reason `0x8C` (Bad Authentication Method). Omit that property and use a supported method described in [Security](security.md).
+- Core rejects shared subscriptions. Ordinary subscriptions can use a nonzero subscription identifier.
 
 These limits mean that this guide is not a claim of complete MQTT v5 conformance.
 Session protocol and message properties are also exposed in parts of the dashboard
@@ -240,22 +246,27 @@ const client = mqtt.connect('mqtt://localhost:1883', {
 });
 
 client.on('connect', () => {
-  client.subscribe('sensor/data', { qos: 1, nl: false, rap: true, rh: 0 });
+  client.subscribe('sensor/temperature', { qos: 1, nl: false, rap: true, rh: 0 }, (err, granted) => {
+    if (err || !granted.length || granted[0].qos >= 128) {
+      console.error(err || 'Subscription denied');
+      client.end();
+      return;
+    }
+    client.publish('sensor/temperature', '{"value": 23.5}', {
+      qos: 1,
+      properties: {
+        messageExpiryInterval: 3600,
+        contentType: 'application/json',
+        userProperties: { sensor: 'DHT22', location: 'room-5' }
+      }
+    });
+  });
 });
 
 client.on('message', (topic, payload, packet) => {
   console.log(`Topic: ${topic}, Payload: ${payload.toString()}`);
   if (packet.properties) {
     console.log(`Content Type: ${packet.properties.contentType}`);
-  }
-});
-
-client.publish('sensor/temperature', '{"value": 23.5}', {
-  qos: 1,
-  properties: {
-    messageExpiryInterval: 3600,
-    contentType: 'application/json',
-    userProperties: { sensor: 'DHT22', location: 'room-5' }
   }
 });
 ```

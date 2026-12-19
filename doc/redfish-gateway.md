@@ -104,7 +104,9 @@ Redfish configuration consists of two layers:
 
 ### 3.1 Server Configuration (`config.yaml`)
 
-Enable the Redfish feature in `config.yaml`:
+On Core 1.8.37, startup checks the Redfish flag before the enabled feature set is available. The route can be absent even when both settings are enabled. Check the startup logs and request `GET /redfish/v1` on the configured listener before connecting monitoring tools. A missing route is distinct from an authentication failure.
+
+The following example allows anonymous reads. Use it only on an isolated test network.
 
 ```yaml
 GraphQL:
@@ -123,11 +125,11 @@ Redfish:
   AnonymousEnabled: true          # Allow unauthenticated GET access for monitoring tools
 ```
 
-> **Note**: When `Port` is 0 (or omitted), Redfish is multiplexed onto the main HTTP/GraphQL port (default `4000`).
+When deployed with `Redfish.Port` set to 0 or omitted, Redfish is multiplexed onto the main HTTP/GraphQL port (default `4000`).
 
 ---
 
-A positive `Redfish.Port` starts a separate HTTP listener. Keep the default mount path when clients follow returned links: the current response models embed `/redfish/v1` URLs.
+When deployed, a positive `Redfish.Port` selects a separate HTTP listener. Keep the default mount path when clients follow returned links: the current response models embed `/redfish/v1` URLs.
 
 ### 3.2 Gateway Configuration Model
 

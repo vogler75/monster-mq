@@ -5,6 +5,12 @@ The Go edge broker (MonsterMQ Edge) exposes a compatible subset where implemente
 check the running broker's schema and enabled features before using a full-broker
 example on an edge node.
 
+## Complete operator and API manual
+
+Start with the [MonsterMQ Core manual](manual/README.md) for a first deployment and worked examples. The manual includes the detailed guides listed below.
+
+[Quick start](manual/getting-started.md) | [Runtime settings](manual/yaml-runtime.md) | [Feature flags](manual/yaml-services.md) | [PeerLink settings](manual/yaml-peerlink.md) | [REST](manual/rest.md) | [GraphQL](manual/graphql.md) | [Troubleshooting](manual/operations.md)
+
 ## Start and operate
 
 | Guide | Purpose |
@@ -38,6 +44,7 @@ example on an edge node.
 | Guide | Purpose |
 |---|---|
 | [MQTT client bridge](mqtt-client.md) | Remote MQTT broker bridge, TLS, mutual TLS and AWS IoT Core. |
+| [Redis protocol server](redis-server.md) | RESP2 commands, database mappings and MQTT Pub/Sub. |
 | [Kafka](kafka.md) | Kafka message bus, bidirectional bridges, and compatible server. |
 | [NATS](nats.md) | Native NATS listener, client bridge, topic mapping, and TLS limits. |
 | [Zenoh](zenoh.md) | Live broker federation and current-value query behavior. |
