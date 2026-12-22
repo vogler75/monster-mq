@@ -1,0 +1,11 @@
+Release v1.8.38
+Built from commit: 67e2ed1b
+Date: 2026-12-22 07:59:22
+
+Changes since v1.8.37:
+---
+67e2ed1b docs: add Core broker manual and update configuration and protocol guides
+dbdc0d41 docs: streamline repository guidance
+39fa12c7 chore(license): switch license from MIT to Apache 2.0
+3f63923d chore(license): switch license from GPL v3.0 to MIT
+83f28518 fix(mcp): handle roots/list_changed and unknown client notifications gracefully
