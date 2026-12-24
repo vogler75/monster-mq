@@ -35,6 +35,8 @@
   }, {
     "pattern":"\\Q\\E"
   }, {
+    "pattern":"\\Qio/questdb/client/bin/windows-x86-64/libquestdb.dll\\E"
+  }, {
     "pattern":"\\Qgit-sha.txt\\E"
   }, {
     "pattern":"\\Qjndi.properties\\E"

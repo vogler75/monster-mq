@@ -490,6 +490,14 @@
   "fields":[{"name":"MAX_MEMORY"}, {"name":"UNALIGNED"}]
 },
 {
+  "name":"io.questdb.client.cutlass.qwp.client.sf.cursor.SegmentManager$RingEntry",
+  "fields":[{"name":"quiescenceCleanup"}, {"name":"state"}]
+},
+{
+  "name":"io.questdb.client.std.Unsafe$1Probe",
+  "fields":[{"name":"intField"}]
+},
+{
   "name":"java.nio.Buffer",
   "fields":[{"name":"address"}]
 },
