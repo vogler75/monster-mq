@@ -1,0 +1,103 @@
+{
+  "resources":{
+  "includes":[{
+    "pattern":"\\QMETA-INF/maven/org.xerial/sqlite-jdbc/pom.properties\\E"
+  }, {
+    "pattern":"\\QMETA-INF/services/dev.langchain4j.http.client.HttpClientBuilderFactory\\E"
+  }, {
+    "pattern":"\\QMETA-INF/services/io.vertx.config.spi.ConfigProcessor\\E"
+  }, {
+    "pattern":"\\QMETA-INF/services/io.vertx.config.spi.ConfigStoreFactory\\E"
+  }, {
+    "pattern":"\\QMETA-INF/services/io.vertx.core.spi.JsonFactory\\E"
+  }, {
+    "pattern":"\\QMETA-INF/services/io.vertx.core.spi.VerticleFactory\\E"
+  }, {
+    "pattern":"\\QMETA-INF/services/io.vertx.core.spi.VertxServiceProvider\\E"
+  }, {
+    "pattern":"\\QMETA-INF/services/io.vertx.spi.cluster.hazelcast.spi.HazelcastObjectProvider\\E"
+  }, {
+    "pattern":"\\QMETA-INF/services/java.lang.System$LoggerFinder\\E"
+  }, {
+    "pattern":"\\QMETA-INF/services/java.net.spi.InetAddressResolverProvider\\E"
+  }, {
+    "pattern":"\\QMETA-INF/services/java.net.spi.URLStreamHandlerProvider\\E"
+  }, {
+    "pattern":"\\QMETA-INF/services/java.nio.channels.spi.SelectorProvider\\E"
+  }, {
+    "pattern":"\\QMETA-INF/services/java.sql.Driver\\E"
+  }, {
+    "pattern":"\\QMETA-INF/services/java.time.zone.ZoneRulesProvider\\E"
+  }, {
+    "pattern":"\\QMETA-INF/services/java.util.spi.ResourceBundleControlProvider\\E"
+  }, {
+    "pattern":"\\QMETA-INF/services/org.slf4j.spi.SLF4JServiceProvider\\E"
+  }, {
+    "pattern":"\\Q\\E"
+  }, {
+    "pattern":"\\Qgit-sha.txt\\E"
+  }, {
+    "pattern":"\\Qjndi.properties\\E"
+  }, {
+    "pattern":"\\Qlogging.properties\\E"
+  }, {
+    "pattern":"\\Qorg/postgresql/driverconfig.properties\\E"
+  }, {
+    "pattern":"\\Qorg/sqlite/native/Windows/x86_64/sqlitejdbc.dll\\E"
+  }, {
+    "pattern":"\\Qschema-agents.graphqls\\E"
+  }, {
+    "pattern":"\\Qschema-datacatalog.graphqls\\E"
+  }, {
+    "pattern":"\\Qschema-flows.graphqls\\E"
+  }, {
+    "pattern":"\\Qschema-genai-providers.graphqls\\E"
+  }, {
+    "pattern":"\\Qschema-genai.graphqls\\E"
+  }, {
+    "pattern":"\\Qschema-influxdb-logger.graphqls\\E"
+  }, {
+    "pattern":"\\Qschema-kafka-servers.graphqls\\E"
+  }, {
+    "pattern":"\\Qschema-mcp-servers.graphqls\\E"
+  }, {
+    "pattern":"\\Qschema-mutations.graphqls\\E"
+  }, {
+    "pattern":"\\Qschema-peerlink.graphqls\\E"
+  }, {
+    "pattern":"\\Qschema-queries.graphqls\\E"
+  }, {
+    "pattern":"\\Qschema-redfish.graphqls\\E"
+  }, {
+    "pattern":"\\Qschema-scripts.graphqls\\E"
+  }, {
+    "pattern":"\\Qschema-sparkplugb-decoder.graphqls\\E"
+  }, {
+    "pattern":"\\Qschema-subscriptions.graphqls\\E"
+  }, {
+    "pattern":"\\Qschema-timebase-logger.graphqls\\E"
+  }, {
+    "pattern":"\\Qschema-topic-schema.graphqls\\E"
+  }, {
+    "pattern":"\\Qschema-types.graphqls\\E"
+  }, {
+    "pattern":"\\Qschema-virtualtopictrees.graphqls\\E"
+  }, {
+    "pattern":"\\Qversion.txt\\E"
+  }, {
+    "pattern":"\\Qvertx-default-jul-logging.properties\\E"
+  }, {
+    "pattern":"java.base:\\Qjdk/internal/icu/impl/data/icudt72b/nfkc.nrm\\E"
+  }, {
+    "pattern":"java.base:\\Qjdk/internal/icu/impl/data/icudt72b/uprops.icu\\E"
+  }, {
+    "pattern":"java.base:\\Qsun/net/idn/uidna.spp\\E"
+  }]},
+  "bundles":[{
+    "name":"i18n.Parsing",
+    "locales":[""]
+  }, {
+    "name":"i18n.Validation",
+    "locales":[""]
+  }]
+}

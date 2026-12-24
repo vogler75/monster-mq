@@ -67,6 +67,14 @@ import java.util.logging.Logger
 import kotlin.system.exitProcess
 
 fun main(args: Array<String>) {
+    // GraalVM 21 on Windows can stall during GC with the Vert.x DNS resolver.
+    // Select the system resolver before Vert.x starts, respecting explicit overrides.
+    if (System.getProperty("org.graalvm.nativeimage.imagecode") == "runtime" &&
+        System.getProperty("os.name").startsWith("Windows") &&
+        System.getProperty("vertx.disableDnsResolver") == null
+    ) {
+        System.setProperty("vertx.disableDnsResolver", "true")
+    }
     System.setProperty("polyglot.engine.WarnInterpreterOnly", "false")
     Monster(args)
 }

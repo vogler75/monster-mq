@@ -1,0 +1,5 @@
+/work/
+/dist/
+/__pycache__/
+/svm_err_*
+/hs_err_pid*
