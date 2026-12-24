@@ -59,7 +59,9 @@ import kotlin.concurrent.thread
  * - Publishes OPC UA value changes as MQTT messages
  * - Handles reconnection and error recovery
  */
-class OpcUaConnector : AbstractVerticle() {
+class OpcUaConnector(
+    private val loadKeyStore: (KeyStoreLoader) -> KeyStoreLoader = KeyStoreLoader::load
+) : AbstractVerticle() {
 
     // Metrics counters (OPC UA -> MQTT is messagesIn; MQTT -> OPC UA future writes would be messagesOut)
     private val messagesInCounter = java.util.concurrent.atomic.AtomicLong(0)
@@ -112,10 +114,29 @@ class OpcUaConnector : AbstractVerticle() {
 
             logger.info("Starting OpcUaConnector for device: ${deviceConfig.name}")
 
-            // Initialize certificate management
+            initializeCertificates()
+                .map {
+                    setupMetricsEndpoint()
+                    setupActionEndpoint()
+                }
+                .onFailure { startPromise.fail(it) }
+                .onSuccess {
+                    logger.info("OpcUaConnector for device ${deviceConfig.name} started successfully")
+                    startPromise.complete()
+                    startInitialConnection()
+                }
+        } catch (e: Exception) {
+            logger.severe("Exception during OpcUaConnector startup: ${e.message}")
+            startPromise.fail(e)
+        }
+    }
+
+    // Keystore and trust-list I/O, RSA generation and hostname lookup can block.
+    private fun initializeCertificates(): Future<Unit> =
+        vertx.executeBlocking(Callable {
             try {
                 // Pass device name to create unique certificate files per device
-                keyStoreLoader = KeyStoreLoader(opcUaConfig.certificateConfig, deviceConfig.name).load()
+                keyStoreLoader = loadKeyStore(KeyStoreLoader(opcUaConfig.certificateConfig, deviceConfig.name))
                 logger.info("Certificate management initialized for device: ${deviceConfig.name}")
 
                 // Only initialize trust manager if we need certificate validation
@@ -151,33 +172,20 @@ class OpcUaConnector : AbstractVerticle() {
                 }
             }
 
-            // Start connector successfully regardless of initial connection status
-            logger.info("OpcUaConnector for device ${deviceConfig.name} started successfully")
+        })
 
-            // Register metrics endpoint
-            setupMetricsEndpoint()
-
-            // Register action endpoint
-            setupActionEndpoint()
-
-            startPromise.complete()
-
-            // Attempt initial connection in the background - if it fails, reconnection will be scheduled
-            connectToOpcUaServer()
-                .compose { setupStaticSubscriptions() }
-                .onComplete { result ->
-                    if (result.succeeded()) {
-                        logger.info("Initial OPC UA connection successful for device ${deviceConfig.name}")
-                        setupWriteSubscriptions()
-                    } else {
-                        logger.warning("Initial OPC UA connection failed for device ${deviceConfig.name}: ${result.cause()?.message}. Will retry automatically.")
-                    }
+    private fun startInitialConnection() {
+        // Attempt initial connection in the background - if it fails, reconnection will be scheduled
+        connectToOpcUaServer()
+            .compose { setupStaticSubscriptions() }
+            .onComplete { result ->
+                if (result.succeeded()) {
+                    logger.info("Initial OPC UA connection successful for device ${deviceConfig.name}")
+                    setupWriteSubscriptions()
+                } else {
+                    logger.warning("Initial OPC UA connection failed for device ${deviceConfig.name}: ${result.cause()?.message}. Will retry automatically.")
                 }
-
-        } catch (e: Exception) {
-            logger.severe("Exception during OpcUaConnector startup: ${e.message}")
-            startPromise.fail(e)
-        }
+            }
     }
 
     override fun stop(stopPromise: Promise<Void>) {
