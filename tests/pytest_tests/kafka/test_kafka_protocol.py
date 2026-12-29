@@ -1220,3 +1220,78 @@ def test_kafka_servers_graphql_returns_advertised_address(broker_config):
         server = next(s for s in result["data"]["kafkaServers"] if s["name"] == STREAM_SERVER_NAME)
         assert server["advertisedHost"] == "kafka.example.test"
         assert server["advertisedPort"] == 19094
+
+
+@pytest.mark.skipif(os.getenv("SKIP_KAFKA_SERVER", "0") == "1", reason="Kafka Server tests skipped")
+def test_kafka_fetch_v2_messageset_v1_timestamp(broker_config):
+    """Fetch v2+ returns MessageSet v1 (magic=1, attributes=0x08 LogAppendTime) with arrival timestamp and valid CRC32."""
+    with kafka_stream_server(broker_config):
+        sock = connect_stream_server(broker_config)
+        try:
+            err, start_offset = latest_offset(sock, 1001, STORE_STREAM)
+            assert err == 0
+
+            marker = f"v1-ts-{time.time()}".encode()
+            before_ms = int(time.time() * 1000) - 5000
+            assert produce_error(sock, 1002, STORE_STREAM, 0, b"pytest/store/ts", marker) == 0
+            after_ms = int(time.time() * 1000) + 5000
+            time.sleep(0.3)
+
+            # Build Fetch v2 request: replica_id, max_wait_ms, min_bytes, topic_count
+            payload = struct.pack('>iiii', -1, 500, 1, 1)
+            payload += pack_string(STORE_STREAM) + struct.pack('>i', 1)
+            payload += struct.pack('>iqi', 0, start_offset, 1024 * 1024)
+            sock.sendall(make_request(API_FETCH, 2, 1003, "pytest", payload))
+
+            resp = read_response(sock)
+            assert resp is not None
+
+            corr_id, throttle_ms, topic_count = struct.unpack_from('>iii', resp, 0)
+            assert corr_id == 1003
+            assert throttle_ms == 0
+            assert topic_count == 1
+
+            topic_name, offset = unpack_string(resp, 12)
+            assert topic_name == STORE_STREAM
+
+            pcount, = struct.unpack_from('>i', resp, offset)
+            assert pcount == 1
+            offset += 4
+
+            pid, error_code, hw, record_set_size = struct.unpack_from('>ihqi', resp, offset)
+            assert pid == 0
+            assert error_code == 0
+            assert hw >= start_offset + 1
+            assert record_set_size > 0
+            offset += 4 + 2 + 8 + 4
+
+            data = resp[offset:offset + record_set_size]
+            pos = 0
+            found = False
+            while pos < len(data):
+                moff, msize = struct.unpack_from('>qi', data, pos)
+                pos += 12
+                crc, = struct.unpack_from('>i', data, pos)
+                body = data[pos + 4:pos + msize]
+                expected_crc = zlib.crc32(body) & 0xffffffff
+                assert (crc & 0xffffffff) == expected_crc
+
+                magic, attr, timestamp = struct.unpack_from('>bbq', body, 0)
+                assert magic == 1
+                assert attr == 0x08
+
+                klen, = struct.unpack_from('>i', body, 10)
+                key = body[14:14 + klen]
+                vpos = 14 + klen
+                vlen, = struct.unpack_from('>i', body, vpos)
+                value = body[vpos + 4:vpos + 4 + vlen]
+
+                if value == marker:
+                    found = True
+                    assert key == b"pytest/store/ts"
+                    assert before_ms <= timestamp <= after_ms, f"timestamp {timestamp} outside [{before_ms}, {after_ms}]"
+                pos += msize
+
+            assert found, "Published marker record not found in Fetch v2 response"
+        finally:
+            sock.close()

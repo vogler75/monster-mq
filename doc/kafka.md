@@ -207,6 +207,9 @@ Protocol behaviour (identical to the MonsterMQ Edge Kafka server):
   unknown topic is empty with error 0. The Fetch high watermark is the next
   offset (same as ListOffsets "latest"); the Fetch ACL is checked against the
   stream's topic filter.
+- Fetch v0–v1 encodes MessageSet v0 (`magic = 0`); Fetch v2+ encodes MessageSet
+  v1 (`magic = 1`, `attributes = 0x08` `LogAppendTime`) with the broker's
+  internal arrival timestamp.
 - ApiVersions with a version above 0 answers error 35 plus the v0 key list.
 - SASL: only PLAIN (error 33 otherwise). SaslHandshake v0 expects raw PLAIN
   tokens, v1 expects SaslAuthenticate requests; a failed authentication returns

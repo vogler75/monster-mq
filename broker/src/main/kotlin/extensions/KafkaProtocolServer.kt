@@ -1248,6 +1248,8 @@ class KafkaProtocolServer(
                     response.writeInt(0) // sessionId = 0
                 }
 
+                val useV1 = apiVersion.toInt() >= 2
+
                 val byTopic = results.groupBy { it.topic }
                 response.writeInt(byTopic.size)
                 byTopic.forEach { (topicName, topicResults) ->
@@ -1268,7 +1270,7 @@ class KafkaProtocolServer(
                         response.writeInt(0) // abortedTransactions array length = 0
                     }
 
-                    // Serialize MessageSet V0 records
+                    // Serialize MessageSet V0 (Fetch v0-v1) or MessageSet V1 (Fetch v2+, KIP-32)
                     val messageSetWriter = KafkaBufferWriter()
                     result.records.forEach { (offset, message) ->
                         // Offset: INT64
@@ -1279,33 +1281,31 @@ class KafkaProtocolServer(
                         val payloadSize = payloadBytes.size
                         val keyBytes = message.topicName.toByteArray(StandardCharsets.UTF_8)
                         val keyLen = keyBytes.size
-                        val msgSize = 4 + 1 + 1 + (4 + keyLen) + (4 + payloadSize) // crc (4) + magic (1) + attr (1) + keyLen (4) + key + valLen (4) + payload
+                        val msgSize = 4 + 1 + 1 + (if (useV1) 8 else 0) + (4 + keyLen) + (4 + payloadSize) // crc (4) + magic (1) + attr (1) + [timestamp (8)] + keyLen (4) + key + valLen (4) + payload
                         messageSetWriter.writeInt(msgSize)
 
-                        // Calculate CRC32 of: Magic + Attributes + KeyLength + Key + ValueLength + Payload
-                        val crcCalculator = CRC32()
-                        val magic = 0.toByte()
-                        val attr = 0.toByte()
-                        
+                        // Calculate CRC32 of: Magic + Attributes + [Timestamp] + KeyLength + Key + ValueLength + Payload
+                        val magic = if (useV1) 1.toByte() else 0.toByte()
+                        val attr = if (useV1) 0x08.toByte() else 0.toByte() // 0x08 = LogAppendTime (broker arrival timestamp)
                         val crcBuffer = KafkaBufferWriter()
                         crcBuffer.writeByte(magic)
                         crcBuffer.writeByte(attr)
+                        if (useV1) {
+                            crcBuffer.writeLong(message.time.toEpochMilli())
+                        }
                         crcBuffer.writeInt(keyLen)
                         crcBuffer.writeRawBytes(keyBytes)
                         crcBuffer.writeInt(payloadSize)
                         crcBuffer.writeRawBytes(payloadBytes)
-                        
-                        crcCalculator.update(crcBuffer.toBuffer().bytes)
+
+                        val bodyBytes = crcBuffer.toBuffer().bytes
+                        val crcCalculator = CRC32()
+                        crcCalculator.update(bodyBytes)
                         val crcVal = crcCalculator.value.toInt()
 
-                        // Write message payload
+                        // Write CRC32 + message body
                         messageSetWriter.writeInt(crcVal)
-                        messageSetWriter.writeByte(magic)
-                        messageSetWriter.writeByte(attr)
-                        messageSetWriter.writeInt(keyLen)
-                        messageSetWriter.writeRawBytes(keyBytes)
-                        messageSetWriter.writeInt(payloadSize)
-                        messageSetWriter.writeRawBytes(payloadBytes)
+                        messageSetWriter.writeRawBytes(bodyBytes)
                     }
 
                     val serializedBytes = messageSetWriter.toBuffer()
