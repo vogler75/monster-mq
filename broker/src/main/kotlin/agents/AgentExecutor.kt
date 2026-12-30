@@ -541,7 +541,7 @@ class AgentExecutor(
         builder
             .chatMemoryProvider { memoryId -> memoryFor(memoryId.toString()) }
             .tools(tools)
-            .maxSequentialToolsInvocations(agentConfig.maxToolIterations)
+            .maxToolCallingRoundTrips(agentConfig.maxToolIterations)
             // Lets independent tool calls of one LLM response (e.g. several invokeAgent calls) run in parallel
             .executeToolsConcurrently()
             .chatRequestTransformer { request -> injectContextData(request) }
