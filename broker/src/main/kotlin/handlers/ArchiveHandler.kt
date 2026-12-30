@@ -435,6 +435,7 @@ class ArchiveHandler(
         val databaseConfig = JsonObject()
         configJson.getJsonObject("Postgres")?.let { databaseConfig.put("Postgres", it) }
         configJson.getJsonObject("CrateDB")?.let { databaseConfig.put("CrateDB", it) }
+        configJson.getJsonObject("QuestDB")?.let { databaseConfig.put("QuestDB", it) }
         configJson.getJsonObject("MongoDB")?.let { databaseConfig.put("MongoDB", it) }
         configJson.getJsonObject("SQLite")?.let { databaseConfig.put("SQLite", it) }
         configJson.getJsonObject("Kafka")?.let { databaseConfig.put("Kafka", it) }
