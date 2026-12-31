@@ -70,12 +70,15 @@ class TopicTree<K, V> : ITopicTree<K, V> {
 
     /** MQTT §4.7.1.2: a trailing "#" also matches its parent level, so "a/+/#" matches "a/b". */
     private fun parentMatches(node: Node<K, V>): List<Pair<K, V>> =
-        node.children["#"]?.dataset?.toList() ?: emptyList()
+        node.children["#"]?.let { entries(it) } ?: emptyList()
+
+    // Map.toList() can fail while an entry is removed
+    private fun entries(node: Node<K, V>): List<Pair<K, V>> = node.dataset.map { Pair(it.key, it.value) }
 
     /** Dataset of [node] plus its "#" parent matches; avoids an extra list when there is no "#" child. */
     private fun datasetWithParent(node: Node<K, V>): List<Pair<K, V>> {
-        val hash = node.children["#"]?.dataset
-        return if (hash.isNullOrEmpty()) node.dataset.toList() else node.dataset.toList() + hash.toList()
+        val hash = node.children["#"]
+        return if (hash == null || hash.dataset.isEmpty()) entries(node) else entries(node) + entries(hash)
     }
 
     override fun add(topicName: String) = add(topicName, null, null)
@@ -92,7 +95,8 @@ class TopicTree<K, V> : ITopicTree<K, V> {
             }
         }
         val xs = Utils.getTopicLevels(topicName)
-        if (xs.isNotEmpty()) addTopicNode(root, xs.first(), xs.drop(1))
+        // Otherwise a topic could be added below a node that is just being deleted because it is empty
+        if (xs.isNotEmpty()) synchronized(this) { addTopicNode(root, xs.first(), xs.drop(1)) }
     }
 
     override fun del(topicName: String) = del(topicName, null)
@@ -117,10 +121,10 @@ class TopicTree<K, V> : ITopicTree<K, V> {
             }
         }
         val xs = Utils.getTopicLevels(topicName)
-        if (xs.isNotEmpty()) delTopicNode(root, xs.first(), xs.drop(1))
+        if (xs.isNotEmpty()) synchronized(this) { delTopicNode(root, xs.first(), xs.drop(1)) }
     }
 
-    override fun clear() {
+    override fun clear() = synchronized(this) {
         root.children.clear()
         root.dataset.clear()
     }
@@ -190,7 +194,7 @@ class TopicTree<K, V> : ITopicTree<K, V> {
                         if (isFirstLevel && topicStartsWithDollar && !childFilterStartsWithDollar) {
                             listOf()
                         } else {
-                            child.value.dataset.toList()
+                            entries(child.value)
                         }
                     }
                     "+" -> {

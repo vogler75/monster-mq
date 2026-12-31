@@ -31,8 +31,10 @@ class TopicIndexExact {
 
         logger.finest { "ExactTopicIndex.add: topic=[$topic] clientId=[$clientId] qos=[$qos]" }
 
-        val subscribers = index.getOrPut(topic) { ConcurrentHashMap.newKeySet() }
-        subscribers.add(Pair(clientId, qos))
+        // Atomic with remove(), otherwise the client could be added to a set that is just being removed
+        index.compute(topic) { _, subscribers ->
+            (subscribers ?: ConcurrentHashMap.newKeySet()).also { it.add(Pair(clientId, qos)) }
+        }
     }
 
     /**
@@ -49,14 +51,11 @@ class TopicIndexExact {
 
         logger.finest { "ExactTopicIndex.remove: topic=[$topic] clientId=[$clientId]" }
 
-        val subscribers = index[topic] ?: return false
-        val removed = subscribers.removeAll { it.first == clientId }
-
-        // Clean up empty entries
-        if (subscribers.isEmpty()) {
-            index.remove(topic)
+        var removed = false
+        index.computeIfPresent(topic) { _, subscribers ->
+            removed = subscribers.removeAll { it.first == clientId }
+            subscribers.takeIf { it.isNotEmpty() } // Clean up empty entries
         }
-
         return removed
     }
 
@@ -68,7 +67,7 @@ class TopicIndexExact {
      * @return List of (ClientId, QoS) pairs
      */
     fun findSubscribers(topic: String): List<Pair<String, Int>> {
-        return (index[topic] ?: emptySet()).toList()
+        return index[topic]?.let { ArrayList(it) } ?: emptyList() // toList() can fail while a client is removed
     }
 
     /**
@@ -77,7 +76,7 @@ class TopicIndexExact {
      * @return Set of topic names with at least one subscriber
      */
     fun getAllTopics(): Set<String> {
-        return index.keys.toSet()
+        return HashSet(index.keys)
     }
 
     /**
@@ -109,7 +108,7 @@ class TopicIndexExact {
 
     /** Calls cb for every (topic, clientId) subscription. */
     fun forEachSubscription(cb: (topic: String, clientId: String) -> Unit) {
-        index.forEach { (topic, subs) -> subs.toList().forEach { cb(topic, it.first) } }
+        index.forEach { (topic, subs) -> subs.forEach { cb(topic, it.first) } }
     }
 
     /**
@@ -127,14 +126,7 @@ class TopicIndexExact {
         val affectedTopics = mutableListOf<String>()
 
         index.forEach { (topic, subscribers) ->
-            if (subscribers.removeAll { it.first == clientId }) {
-                affectedTopics.add(topic)
-
-                // Clean up empty topics
-                if (subscribers.isEmpty()) {
-                    index.remove(topic)
-                }
-            }
+            if (subscribers.any { it.first == clientId } && remove(topic, clientId)) affectedTopics.add(topic)
         }
 
         return affectedTopics
