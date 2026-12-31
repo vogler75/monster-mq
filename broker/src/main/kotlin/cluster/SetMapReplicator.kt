@@ -18,6 +18,7 @@ class SetMapReplicator(
 ) {
     private val logger: Logger = Utils.getLogger(SetMapReplicator::class.java)
     private val localData = ConcurrentHashMap<String, MutableSet<String>>()
+    private val ownChanges = OwnChanges()
 
     // Keys with wildcards are also kept in a topic tree (key -> values), so finding the keys
     // matching a topic does not need a scan over all keys. Exact keys are looked up in localData.
@@ -43,7 +44,8 @@ class SetMapReplicator(
      * Add a value to the set for a given key
      */
     fun addToSet(key: String, value: String) {
-        localAdd(key, value)
+        val number = ownChanges.next()
+        localAdd(key, value) { ownChanges.mark(key, number); true }
 
         // Broadcast to other nodes
         val event = JsonObject()
@@ -51,7 +53,7 @@ class SetMapReplicator(
             .put("key", key)
             .put("value", value)
 
-        vertx.eventBus().publish(eventBusAddress, event)
+        vertx.eventBus().publish(eventBusAddress, ownChanges.sign(event, number))
         logger.finest { "Added [$value] to set [$key] and broadcasted to cluster" }
     }
 
@@ -59,8 +61,9 @@ class SetMapReplicator(
      * Remove a value from the set for a given key
      */
     fun removeFromSet(key: String, value: String) {
-        if (localData.containsKey(key)) {
-            localRemove(key, value)
+        if (localData[key]?.contains(value) == true) {
+            val number = ownChanges.next()
+            localRemove(key, value) { ownChanges.mark(key, number); true }
 
             // Broadcast to other nodes
             val event = JsonObject()
@@ -68,66 +71,46 @@ class SetMapReplicator(
                 .put("key", key)
                 .put("value", value)
 
-            vertx.eventBus().publish(eventBusAddress, event)
+            vertx.eventBus().publish(eventBusAddress, ownChanges.sign(event, number))
             logger.finest { "Removed [$value] from set [$key] and broadcasted to cluster" }
         }
     }
+
+    /** As [addToSet], but on this node only, for an event that every node handles itself */
+    fun addToSetLocally(key: String, value: String) = localAdd(key, value) { ownChanges.forget(key); true }
 
     /**
      * Remove an entire key
      */
     fun removeKey(key: String) {
-        localRemoveKey(key)
+        val number = ownChanges.next()
+        localRemoveKey(key) { ownChanges.mark(key, number); true }
 
         // Broadcast to other nodes
         val event = JsonObject()
             .put("eventType", EventType.REMOVE_KEY.name)
             .put("key", key)
 
-        vertx.eventBus().publish(eventBusAddress, event)
+        vertx.eventBus().publish(eventBusAddress, ownChanges.sign(event, number))
         logger.finest { "Removed key [$key] and broadcasted to cluster" }
     }
 
     /**
-     * Remove a value from all sets
+     * Remove a value from all sets on this node only, for an event that every node handles itself
      */
     fun removeValueFromAllSets(value: String) {
-        val keysToRemove = mutableListOf<String>()
-
-        localData.forEach { (key, set) ->
-            if (set.remove(value)) {
-                if (Utils.isWildCardTopic(key)) wildcardIndex.del(key, value)
-                if (set.isEmpty()) {
-                    keysToRemove.add(key)
-                }
-
-                // Broadcast each removal
-                val event = JsonObject()
-                    .put("eventType", EventType.REMOVE_FROM_SET.name)
-                    .put("key", key)
-                    .put("value", value)
-
-                vertx.eventBus().publish(eventBusAddress, event)
-            }
-        }
-
-        // Remove empty keys
-        keysToRemove.forEach { localData.remove(it) }
-
-        if (keysToRemove.isNotEmpty()) {
-            logger.fine { "Removed value [$value] from all sets and cleaned up ${keysToRemove.size} empty keys" }
-        }
+        localData.keys.forEach { key -> if (localData[key]?.contains(value) == true) localRemove(key, value) { ownChanges.forget(key); true } }
     }
 
     /**
      * Get the set for a given key
      */
-    fun getSet(key: String): Set<String>? = localData[key]?.toSet()
+    fun getSet(key: String): Set<String>? = localData[key]?.let { HashSet(it) } // toSet() can fail while a value is removed
 
     /**
      * Get all keys
      */
-    fun keys(): Set<String> = localData.keys.toSet()
+    fun keys(): Set<String> = HashSet(localData.keys)
 
     /**
      * Get the values of all keys whose topic filter matches the given topic name.
@@ -144,6 +127,7 @@ class SetMapReplicator(
      * Clear all data
      */
     fun clear() {
+        ownChanges.forgetAll()
         localData.clear()
         wildcardIndex.clear()
 
@@ -151,7 +135,7 @@ class SetMapReplicator(
         val event = JsonObject()
             .put("eventType", EventType.CLEAR.name)
 
-        vertx.eventBus().publish(eventBusAddress, event)
+        vertx.eventBus().publish(eventBusAddress, ownChanges.sign(event, ownChanges.next()))
         logger.fine { "Cleared all entries and broadcasted to cluster" }
     }
 
@@ -167,7 +151,7 @@ class SetMapReplicator(
                 val key = event.getString("key")
                 val value = event.getString("value")
                 if (key != null && value != null) {
-                    localAdd(key, value)
+                    localAdd(key, value) { !ownChanges.isOutdated(event, key) }
                     logger.finest { "Received ADD_TO_SET event for key [$key], value [$value]" }
                 }
             }
@@ -176,7 +160,7 @@ class SetMapReplicator(
                 val key = event.getString("key")
                 val value = event.getString("value")
                 if (key != null && value != null) {
-                    localRemove(key, value)
+                    localRemove(key, value) { !ownChanges.isOutdated(event, key) }
                     logger.finest { "Received REMOVE_FROM_SET event for key [$key], value [$value]" }
                 }
             }
@@ -184,36 +168,49 @@ class SetMapReplicator(
             EventType.REMOVE_KEY -> {
                 val key = event.getString("key")
                 if (key != null) {
-                    localRemoveKey(key)
+                    localRemoveKey(key) { !ownChanges.isOutdated(event, key) }
                     logger.finest { "Received REMOVE_KEY event for key [$key]" }
                 }
             }
 
             EventType.CLEAR -> {
-                localData.clear()
-                wildcardIndex.clear()
+                if (!ownChanges.isOwn(event)) {
+                    localData.clear()
+                    wildcardIndex.clear()
+                }
                 logger.fine { "Received CLEAR event" }
             }
         }
     }
 
-    private fun localAdd(key: String, value: String) {
-        localData.getOrPut(key) { ConcurrentHashMap.newKeySet() }.add(value)
-        if (Utils.isWildCardTopic(key)) wildcardIndex.add(key, value, true)
-    }
+    // Atomic for a key, together with the wildcard index and the check whether the change is allowed. Otherwise
+    // a value could be added to a set that is just being removed.
 
-    private fun localRemove(key: String, value: String) {
-        val set = localData[key] ?: return
-        set.remove(value)
-        if (set.isEmpty()) {
-            localData.remove(key)
+    private fun localAdd(key: String, value: String, allowed: () -> Boolean) {
+        localData.compute(key) { _, set ->
+            if (allowed()) {
+                if (Utils.isWildCardTopic(key)) wildcardIndex.add(key, value, true)
+                (set ?: ConcurrentHashMap.newKeySet()).also { it.add(value) }
+            } else set
         }
-        if (Utils.isWildCardTopic(key)) wildcardIndex.del(key, value)
     }
 
-    private fun localRemoveKey(key: String) {
-        val set = localData.remove(key) ?: return
-        if (Utils.isWildCardTopic(key)) set.forEach { wildcardIndex.del(key, it) }
+    private fun localRemove(key: String, value: String, allowed: () -> Boolean) {
+        localData.compute(key) { _, set ->
+            if (allowed() && set != null) {
+                if (set.remove(value) && Utils.isWildCardTopic(key)) wildcardIndex.del(key, value)
+                set.takeIf { it.isNotEmpty() }
+            } else set
+        }
+    }
+
+    private fun localRemoveKey(key: String, allowed: () -> Boolean) {
+        localData.compute(key) { _, set ->
+            if (allowed()) {
+                if (set != null && Utils.isWildCardTopic(key)) set.forEach { wildcardIndex.del(key, it) }
+                null
+            } else set
+        }
     }
 
     /**

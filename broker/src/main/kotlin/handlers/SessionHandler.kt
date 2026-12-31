@@ -14,6 +14,7 @@ import at.rocworks.cluster.SetMapReplicator
 import at.rocworks.data.*
 import at.rocworks.stores.IQueueStoreAsync
 import at.rocworks.stores.ISessionStoreAsync
+import at.rocworks.stores.QueueStoreType
 import at.rocworks.virtualtrees.VirtualTopicTreeManager
 import at.rocworks.virtualtrees.VtResolver
 import java.util.concurrent.locks.ReentrantLock
@@ -23,12 +24,13 @@ import io.vertx.core.Future
 import io.vertx.core.Promise
 import io.vertx.core.eventbus.DeliveryOptions
 import io.vertx.core.eventbus.Message
+import io.vertx.core.json.JsonArray
 import io.vertx.core.json.JsonObject
-import io.vertx.mqtt.MqttWill
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.BlockingQueue
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -53,6 +55,9 @@ open class SessionHandler(
     // Track which nodes have subscriptions for each topic using ClusterSetMapReplicator
     private lateinit var topicNodeMapping: SetMapReplicator // TopicFilter -> Set<NodeId>
 
+    // ClientIds with a persistent session, on whichever node. Used by queuedByPublisher.
+    private lateinit var persistentSessions: DataReplicator<Boolean>
+
     // Metrics tracking
     private val clientMetrics = ConcurrentHashMap<String, SessionMetrics>() // ClientId -> Metrics
     private val clientDetails = ConcurrentHashMap<String, ClientDetails>() // ClientId -> Session details
@@ -75,7 +80,10 @@ open class SessionHandler(
 
     // Messages to write to the queue store. seq orders them against session deletion (delClient),
     // see sessionDeletedSeq.
-    private data class QueuedMessage(val message: BrokerMessage, val clientIds: List<String>, val seq: Long)
+    private data class QueuedMessage(val message: BrokerMessage, val clientIds: List<String>, val seq: Long) {
+        // The queue has a row with the payload for each client
+        fun size() = clientIds.size * rowSize(message)
+    }
     private val msgAddQueue: BlockingQueue<QueuedMessage> = createMessageQueue()
     private val queueSeq = AtomicLong(0)
     // clientId -> (queueSeq at the time its session was deleted, wall clock time). The batch writer
@@ -85,6 +93,11 @@ open class SessionHandler(
     private val sessionDeletedSeq = ConcurrentHashMap<String, Pair<Long, Long>>()
     private val msgDelQueue: BlockingQueue<Pair<String, String>> = createMessageQueue()
 
+    // Entries added to and written from msgDelQueue, and who waits for how many of them
+    private val removalsAdded = AtomicLong()
+    private val removalsWritten = AtomicLong()
+    private val removalWaiters = ConcurrentLinkedQueue<Pair<Long, Promise<Void>>>()
+
     // Use unified EventBus addresses
     private val subscriptionAddAddress = EventBusAddresses.Cluster.SUBSCRIPTION_ADD
     private val subscriptionDelAddress = EventBusAddresses.Cluster.SUBSCRIPTION_DELETE
@@ -93,6 +106,18 @@ open class SessionHandler(
     private val topicMappingAddress = EventBusAddresses.Cluster.TOPIC_NODE_MAPPING
     private fun nodeMessageAddress(nodeId: String) = EventBusAddresses.Node.messages(nodeId)
     private fun localNodeMessageAddress() = nodeMessageAddress(Monster.getClusterNodeId(vertx))
+
+    // Whether all nodes write to the same queue. Local stores do not become shared by clustering.
+    private val isQueueShared by lazy {
+        Monster.isClustered() && queueStore.getType() in setOf(QueueStoreType.POSTGRES, QueueStoreType.MONGODB)
+    }
+
+    /** For which persistent sessions this node queues a QoS 1/2 message. */
+    private enum class QueueScope {
+        ALL_SESSIONS, // it received the message from the publisher
+        LOCAL_CLIENTS, // every node queues for its own clients
+        NONE // the node that forwarded the message has queued it
+    }
 
     // Removed: sparkplugHandler - replaced by SparkplugB Decoder Device system
     // SparkplugB decoding is now managed through configurable decoder devices
@@ -170,6 +195,19 @@ open class SessionHandler(
         const val COMMAND_SUBSCRIBE = "S"
         const val COMMAND_UNSUBSCRIBE = "U"
         private const val SUBSCRIPTION_ORIGIN_NODE_HEADER = "OriginNodeId"
+        private const val SESSIONS_QUEUED_HEADER = "SessionsQueued"
+        private const val RELEASE_CLIENT_TIMEOUT_MS = 2000L
+        private const val ROUTE_CLEAN_UP_DELAY_MS = 1000L
+        private const val DATABASE_RETRY_MS = 5000L // when the database is not available
+        private const val LOST_SESSIONS_BATCH = 1000 // sessions of a failed node ended in one step
+        // For addresses of this node: such a request can get lost in the cluster while a failed node is removed
+        private val LOCAL_ONLY = DeliveryOptions().setLocalOnly(true)
+
+        // Limit of one write to the queue. A database can reject a larger one (MonsterDB accepts
+        // 16 MiB and 100,000 rows per commit), and the same batch would then fail forever.
+        private const val MAX_BATCH_BYTES = 8L shl 20
+
+        private fun rowSize(message: BrokerMessage) = message.payload.size + 256L
 
         private fun <T> createSubscriptionQueue(): BlockingQueue<T> {
             val size = Monster.getSubscriptionQueueSize()
@@ -217,9 +255,17 @@ open class SessionHandler(
         // Initialize cluster data replicators
         clientNodeMapping = DataReplicator(vertx, clientMappingAddress)
         topicNodeMapping = SetMapReplicator(vertx, topicMappingAddress)
+        persistentSessions = DataReplicator(vertx, EventBusAddresses.Cluster.PERSISTENT_SESSIONS)
 
         // Register codec for client-node mapping (still needed for compatibility with HealthHandler if needed)
         vertx.eventBus().registerDefaultCodec(ClientNodeMapping::class.java, ClientNodeMappingCodec())
+
+        vertx.eventBus().consumer<String>(EventBusAddresses.Node.clientMoved(Monster.getClusterNodeId(vertx))) { message ->
+            // Not at once, the new node of the client may not be known here yet
+            vertx.setTimer(ROUTE_CLEAN_UP_DELAY_MS) {
+                subscriptionManager.getSubscriptions(message.body()).forEach { removeOwnRouteIfUnused(it) }
+            }
+        }
 
         vertx.eventBus().consumer<MqttSubscription>(subscriptionAddAddress) { message ->
             val originNodeId = message.headers().get(SUBSCRIPTION_ORIGIN_NODE_HEADER)
@@ -232,7 +278,7 @@ open class SessionHandler(
         vertx.eventBus().consumer<MqttSubscription>(subscriptionDelAddress) { message ->
             val originNodeId = message.headers().get(SUBSCRIPTION_ORIGIN_NODE_HEADER)
             if (originNodeId != Monster.getClusterNodeId(vertx)) {
-                applySubscriptionDeleted(message.body(), originNodeId)
+                applySubscriptionDeleted(message.body())
             }
         }
 
@@ -242,6 +288,8 @@ open class SessionHandler(
         } else {
             logger.fine("Using ClusterDataReplicator in local mode (no replication)")
         }
+
+        vertx.eventBus().consumer<JsonObject>(EventBusAddresses.Cluster.SESSIONS_LOST) { sessionsLost(it.body()) }
 
         vertx.eventBus().consumer<JsonObject>(clientStatusAddress) { message ->
             logger.fine { "Client status [${message.body()}]" }
@@ -270,7 +318,10 @@ open class SessionHandler(
                 ClientStatus.DELETE -> {
                     clientStatus.remove(clientId)
                     // Messages buffered for the deleted session must not reach a new session
+                    if (isQueueShared) dropMessagesWaitingForQueue(clientId)
                     inFlightMessages.remove(clientId)
+                    // The session has ended, maybe on another node: a will waiting here for its delay is published now
+                    publishPendingWill(clientId)
                     message.reply(true, deliveryOptions)
                 }
                 else -> {
@@ -486,17 +537,25 @@ open class SessionHandler(
         }
 
         val databaseBatchSize = Monster.getDatabaseBatchSize()
-        queueWorkerThread("SubAddQueue", subAddQueue, databaseBatchSize, sessionStore::addSubscriptions)
-        queueWorkerThread("SubDelQueue", subDelQueue, databaseBatchSize, sessionStore::delSubscriptions)
+        queueWorkerThread("SubAddQueue", subAddQueue, databaseBatchSize, execute = sessionStore::addSubscriptions)
+        queueWorkerThread("SubDelQueue", subDelQueue, databaseBatchSize, execute = sessionStore::delSubscriptions)
 
-        queueWorkerThread("MsgAddQueue", msgAddQueue, databaseBatchSize) { queued ->
+        queueWorkerThread("MsgAddQueue", msgAddQueue, databaseBatchSize, QueuedMessage::size) { queued ->
+            fun isDeleted(clientId: String, item: QueuedMessage) = (sessionDeletedSeq[clientId]?.first ?: 0L) >= item.seq
             val block = queued.mapNotNull { item ->
                 val clientIds = if (sessionDeletedSeq.isEmpty()) item.clientIds
-                    else item.clientIds.filter { (sessionDeletedSeq[it]?.first ?: 0L) < item.seq }
+                    else item.clientIds.filterNot { isDeleted(it, item) }
                 if (clientIds.isEmpty()) null else Pair(item.message, clientIds)
             }
             if (block.isEmpty()) return@queueWorkerThread Future.succeededFuture<Void>()
             val future = queueStore.enqueueMessages(block)
+            if (isQueueShared) future.onSuccess {
+                // Another node may have deleted a session during the write
+                val late = queued.flatMap { item ->
+                    item.clientIds.filter { isDeleted(it, item) }.map { Pair(it, item.message.messageUuid) }
+                }
+                if (late.isNotEmpty()) queueStore.removeMessages(late)
+            }
             future.onComplete {
                 // After DB write completes, send triggers to all affected clients
                 val clientIds = block.flatMap { it.second }.toSet()
@@ -506,7 +565,12 @@ open class SessionHandler(
             }
             future
         }
-        queueWorkerThread("MsgDelQueue", msgDelQueue, databaseBatchSize, queueStore::removeMessages)
+        queueWorkerThread("MsgDelQueue", msgDelQueue, databaseBatchSize) { block ->
+            queueStore.removeMessages(block).onSuccess {
+                removalsWritten.addAndGet(block.size.toLong())
+                completeRemovalWaiters()
+            }
+        }
 
         // Only subscribe to message bus if it's Kafka (external source)
         // Internal Vert.x message bus broadcast is no longer used - we use targeted messaging
@@ -520,20 +584,25 @@ open class SessionHandler(
             Future.succeededFuture()
         }
 
+        vertx.eventBus().consumer<String>(EventBusAddresses.Node.releaseClient(Monster.getClusterNodeId(vertx))) { message ->
+            releaseClient(message.body()).onComplete { message.reply(it.succeeded()) }
+        }
+
         // Subscribe to node-specific message address for targeted messages
         // Handles both individual BrokerMessage and bulk BulkNodeMessage
         vertx.eventBus().consumer<Any>(localNodeMessageAddress()) { message ->
+            val scope = if (message.headers().contains(SESSIONS_QUEUED_HEADER)) QueueScope.NONE else QueueScope.LOCAL_CLIENTS
             when (val payload = message.body()) {
                 is BrokerMessage -> {
                     messageBusIn.incrementAndGet()
                     logger.finest { "Received targeted message [${payload.topicName}] [${Utils.getCurrentFunctionName()}]" }
-                    processMessageForLocalClients(payload)
+                    processMessageForLocalClients(payload, scope)
                 }
                 is BulkNodeMessage -> {
                     messageBusIn.addAndGet(payload.messages.size.toLong())
                     logger.finest { "Received bulk message with [${payload.messages.size}] messages [${Utils.getCurrentFunctionName()}]" }
                     payload.messages.forEach { brokerMessage ->
-                        processMessageForLocalClients(brokerMessage)
+                        processMessageForLocalClients(brokerMessage, scope)
                     }
                 }
                 else -> {
@@ -600,8 +669,12 @@ open class SessionHandler(
         }
 
         logger.fine("Loading all sessions and their subscriptions [${Utils.getCurrentFunctionName()}]")
-        val f1 = sessionStore.iterateAllSessions { clientId, nodeId, connected, cleanSession ->
+        val clusterNodeIds = Monster.getClusterNodeIds(vertx).toSet()
+        val f1 = sessionStore.iterateAllSessions { clientId, nodeId, wasConnected, cleanSession ->
             val localNodeId = Monster.getClusterNodeId(vertx)
+            // The clients of a failed node are offline, even if its sessions are not cleaned up yet
+            val connected = wasConnected && (nodeId == localNodeId || nodeId in clusterNodeIds)
+            if (Monster.isClustered() && !cleanSession) persistentSessions.putLoaded(clientId, true)
 
             if (connected) {
                 if (nodeId != localNodeId) {
@@ -646,7 +719,8 @@ open class SessionHandler(
 
             // Build topic-to-node mapping based on where client is located (cluster replication)
             val nodeId = clientNodeMapping.get(clientId) ?: Monster.getClusterNodeId(vertx)
-            topicNodeMapping.addToSet(topicName, nodeId)
+            if (nodeId == Monster.getClusterNodeId(vertx)) topicNodeMapping.addToSet(topicName, nodeId)
+            else topicNodeMapping.addToSetLocally(topicName, nodeId) // The other nodes know it already
             logger.finest { "Loaded subscription [${topicName}] for client [${clientId}] on node [${nodeId}] noLocal=$noLocal retainAsPublished=$retainAsPublished" }
         }
 
@@ -693,6 +767,7 @@ open class SessionHandler(
         name: String,
         queue: BlockingQueue<T>,
         blockSize: Int,
+        itemSize: (T)->Long = { 0 },
         execute: (block: List<T>)->Future<Void>
     ) /*= thread(start = true)*/ {
         logger.fine { "Start [$name] loop" }
@@ -703,8 +778,11 @@ open class SessionHandler(
             vertx.executeBlocking(Callable {
                 queue.poll(100, TimeUnit.MILLISECONDS)?.let { item ->
                     block.add(item)
-                    while (queue.poll()?.let(block::add) != null && block.size < blockSize) {
-                        // nothing to do here
+                    var bytes = itemSize(item)
+                    while (block.size < blockSize && bytes < MAX_BATCH_BYTES) {
+                        val next = queue.poll() ?: break
+                        block.add(next)
+                        bytes += itemSize(next)
                     }
                 }
             }).onComplete {
@@ -741,6 +819,9 @@ open class SessionHandler(
 
     fun getClientStatus(clientId: String): ClientStatus = clientStatus[clientId] ?: ClientStatus.UNKNOWN
     fun isConnected(clientId: String): Boolean = getClientStatus(clientId) == ClientStatus.ONLINE
+
+    /** The node the client is or was last connected to, null if unknown or if that node has failed. */
+    fun getClientNodeId(clientId: String): String? = clientNodeMapping.get(clientId)
 
     // Forcefully disconnect a client via command dispatch
     fun disconnectClient(clientId: String, reason: String? = null) {
@@ -782,8 +863,12 @@ open class SessionHandler(
         onSessionContext {
             cancelSessionExpiryTimer(clientId)
             val timerId = vertx.setTimer(expirySeconds * 1000) {
-                logger.info("Session expired for client [$clientId] after ${expirySeconds}s")
                 sessionExpiryTimers.remove(clientId)
+                if (getClientNodeId(clientId) != Monster.getClusterNodeId(vertx)) {
+                    logger.fine { "Client [$clientId] Continued its session on another node, it does not expire here" }
+                    return@setTimer
+                }
+                logger.info("Session expired for client [$clientId] after ${expirySeconds}s")
                 // The session ends: a will still waiting for its Will Delay is published now (MQTT 5.0 §3.1.3.2.2)
                 publishPendingWill(clientId)
                 delClient(clientId)
@@ -809,17 +894,28 @@ open class SessionHandler(
 
     /**
      * Publish the will message after the delay, unless a new connection for the session cancels it
-     * before (cancelPendingWill) or the session ends earlier (publishPendingWill).
+     * before (cancelPendingWill) or the session ends earlier (publishPendingWill). A connection to
+     * another node cancels it as well.
+     *
+     * @param nodeId the node the client was connected to, null if that node has failed
      */
-    fun scheduleWill(clientId: String, message: BrokerMessage, delaySeconds: Long) {
+    fun scheduleWill(
+        clientId: String, message: BrokerMessage, delaySeconds: Long,
+        nodeId: String? = Monster.getClusterNodeId(vertx)
+    ) {
         onSessionContext {
             pendingWills.remove(clientId)?.let { vertx.cancelTimer(it.timerId) }
             val timerId = vertx.setTimer(delaySeconds * 1000) {
                 val pending = pendingWills[clientId]
                 if (pending != null && pending.message === message) {
                     pendingWills.remove(clientId)
-                    logger.fine { "Will Delay of ${delaySeconds}s expired for client [$clientId] - publishing will message" }
-                    publishMessage(message.copy(time = java.time.Instant.now()))
+                    val currentNodeId = clientNodeMapping.get(clientId)
+                    if (currentNodeId != null && currentNodeId != nodeId) {
+                        logger.info("Client [$clientId] Reconnected to node [$currentNodeId] within the Will Delay Interval - will message discarded")
+                    } else {
+                        logger.fine { "Will Delay of ${delaySeconds}s expired for client [$clientId] - publishing will message" }
+                        publishMessage(message.copy(time = java.time.Instant.now()))
+                    }
                 }
             }
             pendingWills[clientId] = PendingWill(timerId, message)
@@ -1065,6 +1161,32 @@ open class SessionHandler(
         return details != null && !details.cleanSession
     }
 
+    // A persistent session has its messages in the queue store in every state of the connection. In
+    // the buffer they would be lost when the connection closes again or the broker stops.
+    private fun isBufferedWhileConnecting(clientId: String): Boolean =
+        clientStatus[clientId] == ClientStatus.CREATED && !shouldPersistMessagesForClient(clientId)
+
+    /**
+     * With a shared queue, the node that receives a message from its publisher queues it for all
+     * persistent sessions. The nodes do not have to agree on which of them is responsible for a
+     * client, so nothing is lost or queued twice while the client moves to another node, after its
+     * node has failed or when no node has seen it since a restart.
+     */
+    private fun queuedByPublisher(clientId: String, effectiveQos: Int): Boolean =
+        effectiveQos > 0 && isQueueShared && persistentSessions.containsKey(clientId)
+
+    /** Queue messages for sessions on any node. The trigger after the write reaches their client. */
+    private fun queueForSessions(messages: List<BrokerMessage>, sessions: List<Pair<String, Int>>) {
+        sessions.forEach { (clientId, subscriptionQos) ->
+            messages.forEach { msg ->
+                if (msg.peer == null || peerLinkReceiveQueue || clientStatus[clientId] == ClientStatus.ONLINE) {
+                    val effectiveQos = minOf(subscriptionQos, msg.qosLevel)
+                    enqueueMessage(msg.cloneForSubscriber(effectiveQos, effectiveRetain(clientId, msg)), listOf(clientId))
+                }
+            }
+        }
+    }
+
     fun getSessionCount(): Int = clientMetrics.size
 
     fun getTopicIndexSize(): Int {
@@ -1141,7 +1263,16 @@ open class SessionHandler(
         logger.fine { "Unregistered message listener [$listenerId]" }
     }
 
-    fun setClient(clientId: String, cleanSession: Boolean, information: JsonObject): Future<Void> {
+    fun setClient(clientId: String, cleanSession: Boolean, information: JsonObject): Future<Void> =
+        setClient(clientId, cleanSession, information) { Future.succeededFuture() }
+
+    /** @param lastWill published by another node when this one fails while the client is connected */
+    fun setClient(clientId: String, cleanSession: Boolean, information: JsonObject, lastWill: BrokerMessage?): Future<Void> =
+        setClient(clientId, cleanSession, information) { sessionStore.setLastWill(clientId, lastWill) }
+
+    private fun setClient(
+        clientId: String, cleanSession: Boolean, information: JsonObject, sessionStored: () -> Future<Void>
+    ): Future<Void> {
         logger.fine { "Set client [$clientId] clean session [$cleanSession] information [$information]" }
 
         // Initialize metrics and client details
@@ -1155,63 +1286,126 @@ open class SessionHandler(
             information = information.encode()
         )
 
-        // Set client-to-node mapping using replicator
-        clientNodeMapping.put(clientId, nodeId)
+        // Before the client can subscribe, so that every node knows it with the subscription
+        if (Monster.isClustered()) {
+            if (cleanSession) persistentSessions.remove(clientId) else persistentSessions.put(clientId, true)
+        }
+        val previousNodeId = moveClientToNode(clientId, nodeId)
 
-        val payload = JsonObject().put("ClientId", clientId).put("Status", ClientStatus.CREATED)
-        val f1 = sessionStore.setClient(clientId, nodeId, cleanSession, true, information)
+        val details = clientDetails[clientId]
+        val f1 = storeSession(clientId) { retrying ->
+            when {
+                !retrying -> sessionStore.setClient(clientId, nodeId, cleanSession, true, information).compose { sessionStored() }
+                // Deleted, connected to another node, or connected again
+                clientNodeMapping.get(clientId) != nodeId || clientDetails[clientId] !== details -> Future.succeededFuture()
+                else -> sessionStore.setClient(
+                    clientId, nodeId, cleanSession, getClientStatus(clientId) != ClientStatus.PAUSED, information
+                ).compose { sessionStored() }
+            }
+        }
         val f2 = if (cleanSession) {
             queueStore.deleteClientMessages(clientId)
         } else {
             Future.succeededFuture<Void>()
         }
-        val fCombined = Future.all(f1, f2).mapEmpty<Void>()
-        return if (Monster.isClustered()) {
-            val fx = Monster.getClusterNodeIds(vertx).map {
-                vertx.eventBus().request<Boolean>(clientStatusAddress, payload)
-            }
-            Future.all(listOf(fCombined)+fx as List<Future<*>>).mapEmpty()
-
+        val f0 = if (isQueueShared && !cleanSession && previousNodeId != null && previousNodeId != nodeId) {
+            // The other node may be down, or have an older version that does not know this request
+            val address = EventBusAddresses.Node.releaseClient(previousNodeId)
+            vertx.eventBus().request<Boolean>(address, clientId, DeliveryOptions().setSendTimeout(RELEASE_CLIENT_TIMEOUT_MS))
+                .mapEmpty<Void>().recover { Future.succeededFuture() }
         } else {
-            val f3 = vertx.eventBus().request<Boolean>(clientStatusAddress, payload)
-            Future.all(fCombined, f3).mapEmpty()
+            Future.succeededFuture<Void>()
+        }
+        val fCombined = Future.all(f0, f1, f2).mapEmpty<Void>()
+        return Future.all(fCombined, setClientStatus(clientId, ClientStatus.CREATED)).mapEmpty()
+    }
+
+    /**
+     * The client can work without its session in the database, so it does not wait while the database is
+     * not available. But the session has to be stored later, the other nodes need it when this node fails.
+     */
+    private fun storeSession(clientId: String, retrying: Boolean = false, store: (retrying: Boolean) -> Future<Void>): Future<Void> =
+        store(retrying).recover { error ->
+            logger.warning("Client [$clientId] Could not store the session, trying again in [$DATABASE_RETRY_MS] ms: ${error.message}")
+            vertx.setTimer(DATABASE_RETRY_MS) { storeSession(clientId, true, store) }
+            Future.succeededFuture()
+        }
+
+    /**
+     * Every node has to know the status. In a cluster the result does not wait for the other nodes,
+     * because one of them may just have failed. The updates of a client arrive in their order.
+     */
+    private fun setClientStatus(clientId: String, status: ClientStatus): Future<Void> {
+        val payload = JsonObject().put("ClientId", clientId).put("Status", status)
+        if (Monster.isClustered()) {
+            vertx.eventBus().publish(clientStatusAddress, payload)
+            return Future.succeededFuture()
+        }
+        return vertx.eventBus().request<Boolean>(clientStatusAddress, payload).mapEmpty()
+    }
+
+    /**
+     * Map a client to this node. A persistent session keeps its subscriptions when the client
+     * connects to another node, so their topic routing has to follow. Otherwise the other nodes
+     * would not forward messages to this one until the client subscribes again.
+     *
+     * @return the node the client was mapped to before
+     */
+    private fun moveClientToNode(clientId: String, nodeId: String): String? {
+        val topicFilters = if (Monster.isClustered()) subscriptionManager.getSubscriptions(clientId) else emptySet()
+        // Add the new route now, the previous node removes its own route later. So there is always at least one.
+        topicFilters.forEach { topicNodeMapping.addToSet(it, nodeId) }
+        val previousNodeId = clientNodeMapping.put(clientId, nodeId)
+        // Until now the client did not count as one of this node. So its route can have been removed together with
+        // the last other subscription, or a subscription can have arrived that was not in the list above.
+        if (Monster.isClustered()) subscriptionManager.getSubscriptions(clientId).forEach {
+            if (topicNodeMapping.getSet(it)?.contains(nodeId) != true) topicNodeMapping.addToSet(it, nodeId)
+        }
+        if (previousNodeId != null && previousNodeId != nodeId) {
+            // That node knows better whether other clients there still need its routes
+            vertx.eventBus().publish(EventBusAddresses.Node.clientMoved(previousNodeId), clientId)
+            logger.fine { "Moved client [$clientId] with [${topicFilters.size}] subscriptions from node [$previousNodeId] to node [$nodeId]" }
+        }
+        return previousNodeId
+    }
+
+    /**
+     * The client connects to another node. That node must not read the queue before this one has
+     * written which messages are acknowledged or sent, it would deliver them as new messages.
+     */
+    private fun releaseClient(clientId: String): Future<Void> {
+        val written = Promise.promise<Void>()
+        removalWaiters.add(Pair(removalsAdded.get(), written))
+        completeRemovalWaiters()
+        // Writes the buffered delivery states first
+        return written.future().compose { queueStore.resetInFlightMessages(clientId) }
+    }
+
+    private fun completeRemovalWaiters() {
+        removalWaiters.removeIf { (count, promise) ->
+            (removalsWritten.get() >= count).also { if (it) promise.tryComplete() }
         }
     }
 
     fun onlineClient(clientId: String): Future<Void> {
         peerLinkManager?.recordSessionEstablished(clientId)
-        val payload = JsonObject().put("ClientId", clientId).put("Status", ClientStatus.ONLINE)
-        return if (Monster.isClustered()) {
-            val fx = Monster.getClusterNodeIds(vertx).map {
-                vertx.eventBus().request<Boolean>(clientStatusAddress, payload)
-            }
-            Future.all(fx as List<Future<*>>).mapEmpty()
-        } else {
-            vertx.eventBus().request<Boolean>(clientStatusAddress, payload).mapEmpty()
-        }
+        return setClientStatus(clientId, ClientStatus.ONLINE)
     }
 
-    fun pauseClient(clientId: String): Future<Void> {
-        val payload = JsonObject().put("ClientId", clientId).put("Status", ClientStatus.PAUSED)
-        val f1 = sessionStore.setConnected(clientId, false)
-        if (Monster.isClustered()) {
-            val fx = Monster.getClusterNodeIds(vertx).map {
-                vertx.eventBus().request<Boolean>(clientStatusAddress, payload)
-            }
-            return Future.all(listOf(f1)+fx as List<Future<*>>).mapEmpty()
-        } else {
-            val f2 = vertx.eventBus().request<Boolean>(clientStatusAddress, payload)
-            return Future.all(f1, f2).mapEmpty()
-        }
-    }
+    fun pauseClient(clientId: String): Future<Void> =
+        Future.all(sessionStore.setConnected(clientId, Monster.getClusterNodeId(vertx), false), setClientStatus(clientId, ClientStatus.PAUSED)).mapEmpty()
 
-    fun delClient(clientId: String): Future<Void> {
-        // Messages still waiting for the batch writer belong to the deleted session
+    /** Messages still waiting for the batch writer belong to the deleted session. */
+    private fun dropMessagesWaitingForQueue(clientId: String) {
         val now = System.currentTimeMillis()
         sessionDeletedSeq[clientId] = Pair(queueSeq.incrementAndGet(), now)
         if (sessionDeletedSeq.size > 1000) {
             sessionDeletedSeq.entries.removeIf { now - it.value.second > 60_000 }
         }
+    }
+
+    fun delClient(clientId: String): Future<Void> {
+        dropMessagesWaitingForQueue(clientId)
 
         // Clean up session expiry timers, QoS 2 state, and active client instances
         cancelSessionExpiry(clientId)
@@ -1224,6 +1418,7 @@ open class SessionHandler(
 
         // Remove client from node mapping using replicator
         clientNodeMapping.remove(clientId)
+        persistentSessions.remove(clientId)
 
         // Stop routing to the deleted session right away. The store delete below reports the
         // subscriptions only after the database round trip, and messages routed meanwhile would be
@@ -1240,15 +1435,6 @@ open class SessionHandler(
         }
         val f2 = queueStore.deleteClientMessages(clientId)
         return Future.all(f1, f2).mapEmpty()
-    }
-
-    fun setLastWill(clientId: String, will: MqttWill): Future<Void> {
-        if (will.isWillFlag) {
-            val message = BrokerMessage(clientId, will)
-            return sessionStore.setLastWill(clientId, message)
-        } else {
-            return sessionStore.setLastWill(clientId, null)
-        }
     }
 
     fun isPresent(clientId: String): Future<Boolean> = sessionStore.isPresent(clientId)
@@ -1270,26 +1456,35 @@ open class SessionHandler(
             subscription.subscriptionId
         )
 
-        val nodeId = clientNodeMapping.get(subscription.clientId)
-            ?: originNodeId
-            ?: Monster.getClusterNodeId(vertx)
-        topicNodeMapping.addToSet(subscription.topicName, nodeId)
-        logger.finest { "Added topic subscription [${subscription.topicName}] for node [${nodeId}] retainAsPublished=${subscription.retainAsPublished}" }
+        // A node sends only routes to itself, because it knows its own clients best. An event of another node
+        // matters here only if the client has moved to this node in the meantime.
+        val localNodeId = Monster.getClusterNodeId(vertx)
+        val nodeId = clientNodeMapping.get(subscription.clientId) ?: originNodeId ?: localNodeId
+        if (originNodeId == null || nodeId == localNodeId) {
+            topicNodeMapping.addToSet(subscription.topicName, nodeId)
+            logger.finest { "Added topic subscription [${subscription.topicName}] for node [${nodeId}] retainAsPublished=${subscription.retainAsPublished}" }
+        }
     }
 
-    private fun applySubscriptionDeleted(subscription: MqttSubscription, originNodeId: String? = null) {
+    /** Every node calls this and checks whether it still needs its own route. */
+    private fun applySubscriptionDeleted(subscription: MqttSubscription) {
         subscriptionManager.unsubscribe(subscription.clientId, subscription.topicName)
+        removeOwnRouteIfUnused(subscription.topicName)
+    }
 
+    /** Stop routing a topic filter to this node when none of its clients and listeners is subscribed to it. */
+    private fun removeOwnRouteIfUnused(topicFilter: String) {
         val localNodeId = Monster.getClusterNodeId(vertx)
-        val nodeId = clientNodeMapping.get(subscription.clientId)
-            ?: originNodeId
-            ?: localNodeId
-        val remainingClientsOnNode = subscriptionManager.findAllSubscribers(subscription.topicName)
-            .any { (clientId, _) -> (clientNodeMapping.get(clientId) ?: localNodeId) == nodeId }
+        // A listener can have the same id on several nodes, then its subscription is gone when one of them stops it
+        fun isUsed() = graphqlListenerTopics.values.any { topicFilter in it } ||
+            subscriptionManager.findAllSubscribers(topicFilter)
+                .any { (clientId, _) -> (clientNodeMapping.get(clientId) ?: localNodeId) == localNodeId }
 
-        if (!remainingClientsOnNode) {
-            topicNodeMapping.removeFromSet(subscription.topicName, nodeId)
-            logger.finest { "Removed topic subscription [${subscription.topicName}] for node [${nodeId}]" }
+        if (!isUsed()) {
+            topicNodeMapping.removeFromSet(topicFilter, localNodeId)
+            logger.finest { "Removed topic subscription [$topicFilter] for node [$localNodeId]" }
+            // A client can have subscribed between the check and the removal
+            if (isUsed()) topicNodeMapping.addToSet(topicFilter, localNodeId)
         }
     }
 
@@ -1309,7 +1504,10 @@ open class SessionHandler(
         if (targets.isEmpty()) return
         if (enqueueMessages) {
             try {
-                msgAddQueue.add(QueuedMessage(message, targets, queueSeq.incrementAndGet()))
+                val rows = (MAX_BATCH_BYTES / rowSize(message)).toInt().coerceAtLeast(1)
+                targets.chunked(rows).forEach {
+                    msgAddQueue.add(QueuedMessage(message, it, queueSeq.incrementAndGet()))
+                }
             } catch (e: IllegalStateException) {
                 logger.severe("CRITICAL: Message queue overflow! Queue is full (${msgAddQueue.size}/${queueCapacityLabel(msgAddQueue)}). Message [${message.topicName}] to ${targets.size} clients will be LOST. Increase 'Queues.MessageQueueSize' in config.yaml or set it to 0 for an unbounded queue")
             }
@@ -1321,6 +1519,7 @@ open class SessionHandler(
     fun removeMessage(clientId: String, messageUuid: String) {
         try {
             msgDelQueue.add(Pair(clientId, messageUuid))
+            removalsAdded.incrementAndGet()
         } catch (e: IllegalStateException) {
             logger.severe("CRITICAL: Message delete queue overflow! Queue is full (${msgDelQueue.size}/${queueCapacityLabel(msgDelQueue)}). Message removal for client [${clientId}] msg [${messageUuid}] will be LOST. Increase 'Queues.MessageQueueSize' in config.yaml or set it to 0 for an unbounded queue")
         }
@@ -1411,22 +1610,99 @@ open class SessionHandler(
     fun purgeQueuedMessages() = queueStore.purgeQueuedMessages()
     fun deleteClientMessages(clientId: String) = queueStore.deleteClientMessages(clientId)
 
-    fun iterateNodeClients(nodeId: String, callback: (clientId: String, cleanSession: Boolean, lastWill: BrokerMessage) -> Unit)
-    = sessionStore.iterateNodeClients(nodeId, callback)
+    /** A client that was connected to a node when it failed. */
+    private class LostClient(val clientId: String, val cleanSession: Boolean, val lastWill: BrokerMessage?, val willDelay: Long)
 
-    // Public method for node failure handling
+    /** Every node calls this when another node has failed. Its clients and topics get no messages forwarded any more. */
     fun handleNodeFailure(deadNodeId: String) {
-        logger.info("Handling node failure for node [${deadNodeId}]")
-        // Remove all clients from the failed node
-        val removedClients = clientNodeMapping.removeIf { it.value == deadNodeId }
-        if (removedClients) {
-            logger.info("Removed all clients from failed node [${deadNodeId}]")
-        }
-        // Clean up topic mappings for the failed node
+        clientNodeMapping.removeValueLocally(deadNodeId)
         topicNodeMapping.removeValueFromAllSets(deadNodeId)
-        logger.info("Cleaned up topic mappings for failed node [${deadNodeId}]")
+        logger.info("Removed clients and topics of failed node [$deadNodeId]")
     }
 
+    /** Nodes that still have connected sessions in the database, but are not part of the cluster. */
+    fun findFailedNodes(): Future<Set<String>> {
+        val nodes = HashSet<String>()
+        return retry("find sessions of failed nodes") {
+            sessionStore.iterateConnectedClients { _, nodeId -> nodes.add(nodeId) }
+        }.map { nodes - Monster.getClusterNodeIds(vertx).toSet() - "" }
+    }
+
+    /** Repeat a step of the clean-up until the database is available again. */
+    private fun retry(name: String, stop: () -> Boolean = { false }, step: () -> Future<Void>): Future<Void> =
+        step().recover { error ->
+            if (stop()) return@recover Future.failedFuture(error)
+            logger.warning("Could not $name, trying again in [$DATABASE_RETRY_MS] ms: ${error.message}")
+            val next = Promise.promise<Void>()
+            vertx.setTimer(DATABASE_RETRY_MS) { retry(name, stop, step).onComplete(next) }
+            next.future()
+        }
+
+    /**
+     * Only one node calls this, after [handleNodeFailure]: publish the last wills of the clients that
+     * were connected to the failed node, and end or pause their sessions. Clients that have connected
+     * to another node in the meantime are left alone.
+     */
+    fun cleanUpFailedNode(deadNodeId: String): Future<Void> =
+        // One after the other, so that the second one finds no wills that are published already
+        nodeCleanUps.compute(deadNodeId) { _, running ->
+            (running ?: Future.succeededFuture()).recover { Future.succeededFuture() }.compose { endSessionsOfNode(deadNodeId) }
+        }!!
+    private val nodeCleanUps = ConcurrentHashMap<String, Future<Void>>()
+
+    private fun endSessionsOfNode(deadNodeId: String): Future<Void> {
+        val clients = ArrayList<LostClient>()
+        val isBack = { deadNodeId in Monster.getClusterNodeIds(vertx) }
+        return retry("read clients of failed node [$deadNodeId]", isBack) {
+            clients.clear()
+            sessionStore.iterateNodeClients(deadNodeId) { clientId, cleanSession, lastWill, willDelay ->
+                clients.add(LostClient(clientId, cleanSession, lastWill, willDelay))
+            }
+        }.compose {
+            logger.info("Failed node [$deadNodeId] had [${clients.size}] connected clients")
+            // All wills first, changing the sessions takes longer
+            clients.forEach { client ->
+                if (client.lastWill != null && !hasReconnected(client.clientId, deadNodeId)) {
+                    if (client.willDelay > 0) scheduleWill(client.clientId, client.lastWill, client.willDelay, null)
+                    else publishMessage(client.lastWill)
+                }
+            }
+            // In one step for many clients, so that a client that connects meanwhile does not wait long
+            clients.chunked(LOST_SESSIONS_BATCH).fold(Future.succeededFuture<Void>()) { previous, batch ->
+                previous.compose {
+                    var lost = batch
+                    retry("end sessions of failed node [$deadNodeId]", isBack) {
+                        lost = batch.filterNot { hasReconnected(it.clientId, deadNodeId) }
+                        sessionStore.endNodeSessions(deadNodeId, lost.map { it.clientId })
+                    }.onSuccess {
+                        val (clean, persistent) = lost.partition { it.cleanSession }
+                        vertx.eventBus().publish(EventBusAddresses.Cluster.SESSIONS_LOST, JsonObject()
+                            .put("NodeId", deadNodeId)
+                            .put("Clean", JsonArray(clean.map { it.clientId }))
+                            .put("Persistent", JsonArray(persistent.map { it.clientId })))
+                    }
+                }
+            }
+        }
+    }
+
+    /** The sessions of a failed node have ended. A client that has connected again has a new session. */
+    private fun sessionsLost(event: JsonObject) {
+        val deadNodeId = event.getString("NodeId")
+        event.getJsonArray("Clean").map { it as String }.filterNot { hasReconnected(it, deadNodeId) }.forEach { clientId ->
+            subscriptionManager.disconnectClient(clientId)
+            inFlightMessages.remove(clientId)
+            clientStatus.remove(clientId)
+        }
+        event.getJsonArray("Persistent").map { it as String }.filterNot { hasReconnected(it, deadNodeId) }.forEach { clientId ->
+            clientStatus[clientId] = ClientStatus.PAUSED
+        }
+    }
+
+    private fun hasReconnected(clientId: String, deadNodeId: String): Boolean {
+        val nodeId = clientNodeMapping.get(clientId)
+        return nodeId != null && nodeId != deadNodeId
+    }
 
     /**
      * Open while retained messages are delivered after a SUBSCRIBE (the subscription is already
@@ -1602,7 +1878,7 @@ open class SessionHandler(
                         val bulkMessage = BulkNodeMessage(drained)
                         buffer.lastFlushTime = currentTime
 
-                        vertx.eventBus().publish(nodeMessageAddress(nodeId), bulkMessage)
+                        sendToNode(nodeId, bulkMessage)
                         messageBusOut.addAndGet(bulkMessage.messages.size.toLong())
                         bulkMessagingNodesFlushed.addAndGet(bulkMessage.messages.size.toLong())
                         logger.finest { "Flushed bulk to node [$nodeId]: ${bulkMessage.messages.size} messages (timeout)" }
@@ -1660,7 +1936,7 @@ open class SessionHandler(
             .put("subscriptionId", subscriptionId)  // MQTT v5 Subscription Identifier (0 = none)
         val result = Promise.promise<Boolean>()
 
-        vertx.eventBus().request<Boolean>(commandAddress(), request).onComplete { ar ->
+        vertx.eventBus().request<Boolean>(commandAddress(), request, LOCAL_ONLY).onComplete { ar ->
             if (ar.succeeded()) {
                 result.complete(ar.result().body())
             } else {
@@ -1751,7 +2027,7 @@ open class SessionHandler(
             .put(Const.COMMAND_KEY, COMMAND_UNSUBSCRIBE)
             .put(Const.TOPIC_KEY, topicName)
             .put(Const.CLIENT_KEY, client.clientId)
-        vertx.eventBus().request<Boolean>(commandAddress(), request)
+        vertx.eventBus().request<Boolean>(commandAddress(), request, LOCAL_ONLY)
             .onFailure { error ->
                 logger.severe("Unsubscribe request failed [${error}] [${Utils.getCurrentFunctionName()}]")
             }
@@ -1845,9 +2121,10 @@ open class SessionHandler(
 
         logger.finest { "Publishing message [${message.topicName}] to nodes [${targetNodes.joinToString(",")}]" }
 
-        // Send to local clients if this node has subscriptions
-        if (targetNodes.contains(localNodeId)) {
-            processMessageForLocalClients(message)
+        // Send to local clients if this node has subscriptions, and queue for the sessions on all nodes
+        val queueForAll = isQueueShared && message.qosLevel > 0
+        if (queueForAll || targetNodes.contains(localNodeId)) {
+            processMessageForLocalClients(message, if (queueForAll) QueueScope.ALL_SESSIONS else QueueScope.LOCAL_CLIENTS)
         }
 
         // Send to remote nodes that have subscriptions (excluding local node)
@@ -1855,7 +2132,7 @@ open class SessionHandler(
         // This prevents backpressure on the publisher when EventBus queues build up
         if (!bulkMessagingEnabled) {
             remoteNodes.forEach { nodeId ->
-                vertx.eventBus().publish(nodeMessageAddress(nodeId), message)
+                sendToNode(nodeId, message)
                 messageBusOut.incrementAndGet()
             }
         } else {
@@ -1880,7 +2157,7 @@ open class SessionHandler(
                                 if (drained.isNotEmpty()) {
                                     val bulkMessage = BulkNodeMessage(drained)
                                     buffer.lastFlushTime = System.currentTimeMillis()
-                                    vertx.eventBus().publish(nodeMessageAddress(nodeId), bulkMessage)
+                                    sendToNode(nodeId, bulkMessage)
                                     messageBusOut.addAndGet(bulkMessage.messages.size.toLong())
                                     logger.finest { "Flushed bulk to node [$nodeId]: ${bulkMessage.messages.size} messages (size threshold)" }
                                 }
@@ -1891,7 +2168,7 @@ open class SessionHandler(
                     }
                 } catch (e: IllegalStateException) {
                     logger.warning("Bulk buffer overflow for node [$nodeId], sending immediately")
-                    vertx.eventBus().publish(nodeMessageAddress(nodeId), message)
+                    sendToNode(nodeId, message)
                     messageBusOut.incrementAndGet()
                 }
             }
@@ -1997,24 +2274,28 @@ open class SessionHandler(
                 return@forEach
             }
 
-            // In cluster mode, only process clients on this node.
-            // Remote clients will be handled when the message is forwarded to their node
-            // via forwardToRemoteNode() below.
-            val subscribers = if (Monster.isClustered()) {
-                allSubscribers.filter { (clientId, _) ->
-                    val clientNodeId = clientNodeMapping.get(clientId)
-                    clientNodeId == null || clientNodeId == localNodeId
-                }
-            } else {
-                allSubscribers
-            }
-
-            if (subscribers.isEmpty()) {
-                return@forEach
-            }
-
             // Group by QoS and process all subscribers
             msgsFromSender.groupBy { it.qosLevel }.forEach { (msgQos, msgsWithQos) ->
+                // In cluster mode, only process clients on this node and queue for persistent sessions.
+                // Other remote clients will be handled when the message is forwarded to their node
+                // via forwardToRemoteNode() below.
+                val subscribers = if (Monster.isClustered()) {
+                    val (sessions, others) = allSubscribers.partition { (clientId, subscriptionQos) ->
+                        queuedByPublisher(clientId, minOf(subscriptionQos, msgQos))
+                    }
+                    queueForSessions(msgsWithQos, sessions)
+                    others.filter { (clientId, _) ->
+                        val clientNodeId = clientNodeMapping.get(clientId)
+                        clientNodeId == null || clientNodeId == localNodeId
+                    }
+                } else {
+                    allSubscribers
+                }
+
+                if (subscribers.isEmpty()) {
+                    return@forEach
+                }
+
                 // Treat clients as online if they're either explicitly ONLINE or not in clientStatus (internal clients)
                 val (onlineClients, otherClients) = subscribers.partition { (clientId, _) ->
                     clientStatus[clientId] == ClientStatus.ONLINE || clientStatus[clientId] == null
@@ -2118,9 +2399,7 @@ open class SessionHandler(
         val eligibleMessages = if (peerLinkReceiveQueue) messages else messages.filter { it.peer == null }
         if (eligibleMessages.isEmpty()) return
 
-        val (createdClients, offlineClients) = clients.partition { (clientId, _) ->
-            clientStatus[clientId] == ClientStatus.CREATED
-        }
+        val (createdClients, offlineClients) = clients.partition { (clientId, _) -> isBufferedWhileConnecting(clientId) }
 
         // Created clients: queue in-flight (only if effective QoS > 0)
         createdClients.forEach { (clientId, subscriptionQos) ->
@@ -2160,13 +2439,20 @@ open class SessionHandler(
         }
     }
 
+    private fun sendToNode(nodeId: String, message: Any) {
+        val options = DeliveryOptions()
+        // Without this, e.g. from a node with an older version, the other node queues for its clients
+        if (isQueueShared) options.addHeader(SESSIONS_QUEUED_HEADER, "true")
+        vertx.eventBus().publish(nodeMessageAddress(nodeId), message, options)
+    }
+
     /**
      * Forward messages to remote node.
      */
     private fun forwardToRemoteNode(messages: List<BrokerMessage>, nodeId: String) {
         if (!bulkMessagingEnabled) {
             messages.forEach { msg ->
-                vertx.eventBus().publish(nodeMessageAddress(nodeId), msg)
+                sendToNode(nodeId, msg)
                 messageBusOut.incrementAndGet()
             }
         } else {
@@ -2194,7 +2480,7 @@ open class SessionHandler(
                             if (drained.isNotEmpty()) {
                                 val bulkMessage = BulkNodeMessage(drained)
                                 buffer.lastFlushTime = System.currentTimeMillis()
-                                vertx.eventBus().publish(nodeMessageAddress(nodeId), bulkMessage)
+                                sendToNode(nodeId, bulkMessage)
                                 messageBusOut.addAndGet(bulkMessage.messages.size.toLong())
                                 bulkMessagingNodesFlushed.addAndGet(bulkMessage.messages.size.toLong())
                                 logger.finest { "Flushed bulk to node [$nodeId]: ${bulkMessage.messages.size} messages" }
@@ -2207,7 +2493,7 @@ open class SessionHandler(
             } catch (e: IllegalStateException) {
                 logger.warning("Bulk buffer overflow for node [$nodeId], sending messages individually")
                 messages.forEach { msg ->
-                    vertx.eventBus().publish(nodeMessageAddress(nodeId), msg)
+                    sendToNode(nodeId, msg)
                     messageBusOut.incrementAndGet()
                 }
             }
@@ -2276,20 +2562,21 @@ open class SessionHandler(
     // Process messages for local clients only (used for both external and targeted internal messages).
     // Virtual topic trees: the canonical message is delivered once per presented topic name
     // (physical name and every virtual projection).
-    private fun processMessageForLocalClients(message: BrokerMessage) {
+    private fun processMessageForLocalClients(message: BrokerMessage, scope: QueueScope = QueueScope.LOCAL_CLIENTS) {
         val resolver = VirtualTopicTreeManager.resolver()
         if (resolver.isEmpty) {
-            processPresentationForLocalClients(message)
+            processPresentationForLocalClients(message, scope)
             return
         }
         resolver.presentations(message.topicName).forEach { topic ->
             processPresentationForLocalClients(
-                if (topic == message.topicName) message else VtResolver.virtualCopy(message, topic)
+                if (topic == message.topicName) message else VtResolver.virtualCopy(message, topic),
+                scope
             )
         }
     }
 
-    private fun processPresentationForLocalClients(message: BrokerMessage) {
+    private fun processPresentationForLocalClients(message: BrokerMessage, scope: QueueScope) {
         val localNodeId = Monster.getClusterNodeId(vertx)
 
         notifyMessageListeners(message.topicName, listOf(message))
@@ -2301,8 +2588,17 @@ open class SessionHandler(
         }.forEach { (qos, clients) ->
             val m = messageWithQos(message, qos) // Potentially downgrade QoS
 
+            val (sessions, others) = if (scope == QueueScope.LOCAL_CLIENTS) Pair(emptyList(), clients)
+                else clients.partition { (clientId, _) -> queuedByPublisher(clientId, qos) }
+            if (scope == QueueScope.ALL_SESSIONS) {
+                queueForSessions(listOf(m), sessions)
+            } else if (retainedDeliveryWindows.isNotEmpty()) {
+                // The queued copy is newer than a retained message still to be delivered
+                sessions.forEach { (clientId, _) -> withLiveTopic(clientId, m) {} }
+            }
+
             // Group clients by their node - only process clients on this node
-            val localClients = clients.filter { (clientId, _) ->
+            val localClients = others.filter { (clientId, _) ->
                 val clientNodeId = clientNodeMapping.get(clientId)
                 clientNodeId == null || clientNodeId == localNodeId // null means client not yet mapped or local
             }
@@ -2354,9 +2650,7 @@ open class SessionHandler(
                     }
 
                     if (others.isNotEmpty() && (m.peer == null || peerLinkReceiveQueue)) {
-                        val (created, offline) = others.partition { (clientId, _) ->
-                            clientStatus[clientId] == ClientStatus.CREATED
-                        }
+                        val (created, offline) = others.partition { (clientId, _) -> isBufferedWhileConnecting(clientId) }
                         logger.finest { "Created [${created.size}] Offline [${offline.size}] [${Utils.getCurrentFunctionName()}]" }
                         created.forEach { (clientId, _) ->
                             addInFlightMessage(clientId, messageForClient(clientId, m))
@@ -2490,12 +2784,7 @@ open class SessionHandler(
         // Unsubscribe using normal subscription mechanism
         subscriptionManager.unsubscribe(clientId, topicFilter)
 
-        // Update topic-node mapping
-        val localNodeId = Monster.getClusterNodeId(vertx)
-        val hasOtherSubscriptions = subscriptionManager.findAllSubscribers(topicFilter).isNotEmpty()
-        if (!hasOtherSubscriptions) {
-            topicNodeMapping.removeFromSet(topicFilter, localNodeId)
-        }
+        removeOwnRouteIfUnused(topicFilter)
     }
 
     /**

@@ -306,6 +306,11 @@ class SubscriptionManager {
         return result
     }
 
+    /** Get all topics/patterns a client is subscribed to. */
+    fun getSubscriptions(clientId: String): Set<String> =
+        // Has an entry for every subscription. toSet() can fail while one is removed.
+        retainAsPublishedMap[clientId]?.let { HashSet(it.keys) } ?: emptySet()
+
     /** Calls cb for every current (clientId, topic or pattern) subscription. */
     fun forEachSubscription(cb: (clientId: String, topicOrPattern: String) -> Unit) {
         exactIndex.forEachSubscription { t, c -> cb(c, t) }

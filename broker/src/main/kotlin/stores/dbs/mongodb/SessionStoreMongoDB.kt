@@ -6,6 +6,7 @@ import at.rocworks.data.BrokerMessage
 import at.rocworks.data.MqttSubscription
 import at.rocworks.stores.ISessionStoreSync
 import at.rocworks.stores.SessionStoreType
+import at.rocworks.stores.WILL_DELAY
 import com.mongodb.client.MongoClient
 import com.mongodb.client.MongoCollection
 import com.mongodb.client.MongoDatabase
@@ -92,16 +93,12 @@ class SessionStoreMongoDB(
     }
 
     override fun iterateConnectedClients(callback: (clientId: String, nodeId: String) -> Unit) {
-        try {
-            val filter = Document("connected", true)
-            val sessions = sessionsCollection.find(filter)
-            for (doc in sessions) {
-                val clientId = doc.getString("client_id")
-                val nodeId = doc.getString("node_id") ?: ""
-                callback(clientId, nodeId)
-            }
-        } catch (e: Exception) {
-            logger.warning("Error while retrieving connected clients: ${e.message}")
+        val filter = Document("connected", true)
+        val sessions = sessionsCollection.find(filter)
+        for (doc in sessions) {
+            val clientId = doc.getString("client_id")
+            val nodeId = doc.getString("node_id") ?: ""
+            callback(clientId, nodeId)
         }
     }
 
@@ -120,70 +117,44 @@ class SessionStoreMongoDB(
         }
     }
 
-    override fun iterateNodeClients(nodeId: String, callback: (clientId: String, cleanSession: Boolean, lastWill: BrokerMessage) -> Unit) {
-        try {
-            val clients = sessionsCollection.find(eq("node_id", nodeId))
-            for (doc in clients) {
-                val clientId = doc.getString("client_id")
-                val cleanSession = doc.getBoolean("clean_session")
-                // create the lastWill message like in file sessionStorePostgres
-                val lastWill = if (doc.containsKey("last_will")) {
-                    val lastWillDoc = doc.get("last_will", Document::class.java)
-                    val topic = lastWillDoc.getString("topic")
-                    val payload = lastWillDoc.get("payload", Binary::class.java).data
-                    val qos = lastWillDoc.getInteger("qos")
-                    val retain = lastWillDoc.getBoolean("retain")
-                    BrokerMessage(
-                        messageId = 0,
-                        topicName = topic,
-                        payload = payload,
-                        qosLevel = qos,
-                        isRetain = retain,
-                        isDup = false,
-                        isQueued = false,
-                        clientId = clientId
-                    )
-                } else {
-                    BrokerMessage(
-                        messageId = 0,
-                        topicName = "",
-                        payload = ByteArray(0),
-                        qosLevel = 0,
-                        isRetain = false,
-                        isDup = false,
-                        isQueued = false,
-                        clientId = clientId
-                    )
-                }
-                callback(clientId, cleanSession, lastWill)
+    override fun iterateNodeClients(nodeId: String, callback: (clientId: String, cleanSession: Boolean, lastWill: BrokerMessage?, willDelay: Long) -> Unit) {
+        val clients = sessionsCollection.find(and(eq("node_id", nodeId), eq("connected", true)))
+        for (doc in clients) {
+            val clientId = doc.getString("client_id")
+            val cleanSession = doc.getBoolean("clean_session") ?: true
+            val lastWill = doc.get("last_will", Document::class.java)?.let { will ->
+                BrokerMessage(
+                    topicName = will.getString("topic"),
+                    payload = will.get("payload", Binary::class.java).data,
+                    qosLevel = will.getInteger("qos"),
+                    isRetain = will.getBoolean("retain"),
+                    clientId = clientId,
+                    isWill = true
+                )
             }
-        } catch (e: Exception) {
-            logger.warning("Error while retrieving node clients: ${e.message}")
+            val willDelay = doc.get("information", Document::class.java)?.get(WILL_DELAY) as? Number
+            callback(clientId, cleanSession, lastWill, willDelay?.toLong() ?: 0L)
         }
     }
 
     override fun setClient(clientId: String, nodeId: String, cleanSession: Boolean, connected: Boolean, information: JsonObject) {
-        try {
-            val update = Document("\$set", Document(mapOf(
-                "node_id" to nodeId,
-                "clean_session" to cleanSession,
-                "connected" to connected,
-                "information" to Document.parse(information.encode()),
-                "update_time" to System.currentTimeMillis()
-            )))
-            sessionsCollection.updateOne(eq("client_id", clientId), update, UpdateOptions().upsert(true))
-        } catch (e: Exception) {
-            logger.warning("Error while setting client: ${e.message}")
-        }
+        val update = Document("\$set", Document(mapOf(
+            "node_id" to nodeId,
+            "clean_session" to cleanSession,
+            "connected" to connected,
+            "information" to Document.parse(information.encode()),
+            "update_time" to System.currentTimeMillis()
+        )))
+        sessionsCollection.updateOne(eq("client_id", clientId), update, UpdateOptions().upsert(true))
     }
 
-    override fun setConnected(clientId: String, connected: Boolean) {
+    override fun setConnected(clientId: String, nodeId: String, connected: Boolean) {
         try {
             val update = Document("\$set", Document(mapOf(
                 "connected" to connected,
                 "update_time" to System.currentTimeMillis()
             )))
-            sessionsCollection.updateOne(eq("client_id", clientId), update)
+            sessionsCollection.updateOne(and(eq("client_id", clientId), eq("node_id", nodeId)), update)
         } catch (e: Exception) {
             logger.warning("Error while updating client: ${e.message}")
         }
@@ -213,23 +184,19 @@ class SessionStoreMongoDB(
     }
 
     override fun setLastWill(clientId: String, message: BrokerMessage?) {
-        try {
-            val update = if (message != null) {
-                Document("\$set", Document(mapOf(
-                    "last_will.topic" to message.topicName,
-                    "last_will.payload" to Binary(message.payload),
-                    "last_will.qos" to message.qosLevel,
-                    "last_will.retain" to message.isRetain
-                )))
-            } else {
-                Document("\$unset", Document(mapOf(
-                    "last_will" to ""
-                )))
-            }
-            sessionsCollection.updateOne(eq("client_id", clientId), update, UpdateOptions().upsert(true))
-        } catch (e: Exception) {
-            logger.warning("Error while setting last will: ${e.message}")
+        val update = if (message != null) {
+            Document("\$set", Document(mapOf(
+                "last_will.topic" to message.topicName,
+                "last_will.payload" to Binary(message.payload),
+                "last_will.qos" to message.qosLevel,
+                "last_will.retain" to message.isRetain
+            )))
+        } else {
+            Document("\$unset", Document(mapOf(
+                "last_will" to ""
+            )))
         }
+        sessionsCollection.updateOne(eq("client_id", clientId), update)
     }
 
     override fun addSubscriptions(subscriptions: List<MqttSubscription>) {
@@ -286,6 +253,17 @@ class SessionStoreMongoDB(
         } catch (e: Exception) {
             logger.warning("Error while deleting client: ${e.message}")
         }
+    }
+
+    override fun endNodeSessions(nodeId: String, clientIds: List<String>) {
+        val onNode = and(`in`("client_id", clientIds), eq("node_id", nodeId))
+        sessionsCollection.deleteMany(and(onNode, eq("clean_session", true)))
+        val remaining = sessionsCollection.find(`in`("client_id", clientIds)).map { it.getString("client_id") }.toSet()
+        subscriptionsCollection.deleteMany(`in`("client_id", clientIds - remaining))
+        sessionsCollection.updateMany(onNode, Document("\$set", Document(mapOf(
+            "connected" to false,
+            "update_time" to System.currentTimeMillis()
+        ))))
     }
 
     override fun purgeSessions() {

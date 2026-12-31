@@ -13,19 +13,21 @@ interface ISessionStoreAsync {
     fun iterateOfflineClients(callback: (clientId: String) -> Unit): Future<Void>
     fun iterateConnectedClients(callback: (clientId: String, nodeId: String) -> Unit): Future<Void>
     fun iterateAllSessions(callback: (clientId: String, nodeId: String, connected: Boolean, cleanSession: Boolean) -> Unit): Future<Void>
-    fun iterateNodeClients(nodeId: String, callback: (clientId: String, cleanSession: Boolean, lastWill: BrokerMessage) -> Unit): Future<Void>
+    fun iterateNodeClients(nodeId: String, callback: (clientId: String, cleanSession: Boolean, lastWill: BrokerMessage?, willDelay: Long) -> Unit): Future<Void>
     fun iterateSubscriptions(callback: (topic: String, clientId: String, qos: Int, noLocal: Boolean, retainHandling: Int, retainAsPublished: Boolean, subscriptionId: Int) -> Unit): Future<Void>
 
     fun setClient(clientId: String, nodeId: String, cleanSession: Boolean, connected: Boolean, information: JsonObject): Future<Void>
     fun setLastWill(clientId: String, message: BrokerMessage?): Future<Void>
 
-    fun setConnected(clientId: String, connected: Boolean): Future<Void>
+    fun setConnected(clientId: String, nodeId: String, connected: Boolean): Future<Void>
     fun isConnected(clientId: String): Future<Boolean>
     fun isPresent(clientId: String): Future<Boolean>
 
     fun addSubscriptions(subscriptions: List<MqttSubscription>): Future<Void>
     fun delSubscriptions(subscriptions: List<MqttSubscription>): Future<Void>
     fun delClient(clientId: String, callback: (MqttSubscription) -> Unit): Future<Void>
+
+    fun endNodeSessions(nodeId: String, clientIds: List<String>): Future<Void>
 
     fun purgeSessions(): Future<Void>
 }

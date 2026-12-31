@@ -7,6 +7,7 @@ import at.rocworks.data.BulkClientMessage
 import at.rocworks.schema.TopicSchemaPolicyCache
 import at.rocworks.handlers.Backpressure
 import at.rocworks.handlers.SessionHandler
+import at.rocworks.stores.WILL_DELAY
 import io.netty.handler.codec.mqtt.MqttConnectReturnCode
 import io.netty.handler.codec.mqtt.MqttProperties
 import io.netty.handler.codec.mqtt.MqttQoS
@@ -14,6 +15,9 @@ import io.vertx.core.AbstractVerticle
 import io.vertx.core.Future
 import io.vertx.core.Promise
 import io.vertx.core.Vertx
+import io.vertx.core.eventbus.DeliveryOptions
+import io.vertx.core.eventbus.ReplyFailure
+import io.vertx.core.eventbus.ReplyException
 import io.vertx.core.eventbus.Message
 import io.vertx.core.eventbus.MessageConsumer
 import io.vertx.core.json.JsonObject
@@ -181,6 +185,9 @@ class MqttClient(
         private val logger = Utils.getLogger(this::class.java)
 
         private const val RETRY_INTERVAL_MS = Const.QOS2_RETRY_INTERVAL * 1000
+        private const val NEW_NODE_KEY = "NewNodeId" // disconnect command: node of the new connection with the same client id
+        // For the previous connection on another node. A node that hangs would end the new session when it goes on, so not too short.
+        private const val DISCONNECT_TIMEOUT_MS = 30_000L
 
 
         // Vert.x writes every PUBLISH with writeAndFlush (one socket syscall per message) when the
@@ -225,8 +232,48 @@ class MqttClient(
             client.clientIdAssigned = clientIdAssigned
 
             fun doDeploy() {
+                // Not for a connection that was replaced by a newer one while it was waiting
+                if (liveClients[clientId] !== client) {
+                    logger.info("Client [$clientId] Replaced by a newer connection before it was started")
+                    return
+                }
                 vertx.deployVerticle(client).onComplete {
-                    client.startEndpoint()
+                    try {
+                        client.startEndpoint()
+                    } catch (e: Exception) {
+                        // The client has closed the connection while it was waiting
+                        logger.info("Client [$clientId] Connection could not be started: ${e.message}")
+                        undeployEndpoint(vertx, client.deploymentID())
+                    }
+                }
+            }
+
+            /** Close the connection on another cluster node, the new one starts after the clean-up there. */
+            fun closeOnOtherNode(attempt: Int = 1) {
+                logger.info("Client [$clientId] Already connected - disconnecting existing session before deploying new connection")
+                val payload = JsonObject().put(Const.COMMAND_KEY, Const.COMMAND_DISCONNECT).put("Reason", "Duplicate client ID connected")
+                    .put(NEW_NODE_KEY, Monster.getClusterNodeId(vertx))
+                // A failed node does not answer. The client must not wait for the timeout then.
+                val nodeId = sessionHandler.getClientNodeId(clientId)
+                val closed = Promise.promise<Boolean>() // false if the other node did not answer
+                val check = vertx.setPeriodic(100) {
+                    if (nodeId == null || nodeId !in Monster.getClusterNodeIds(vertx)) closed.tryComplete(false)
+                }
+                vertx.eventBus().request<JsonObject>(getCommandAddress(clientId), payload, DeliveryOptions().setSendTimeout(DISCONNECT_TIMEOUT_MS))
+                    .onComplete { reply ->
+                        val noConnection = (reply.cause() as? ReplyException)?.failureType() == ReplyFailure.NO_HANDLERS
+                        closed.tryComplete(reply.succeeded() || noConnection)
+                    }
+                closed.future().onSuccess { answered ->
+                    vertx.cancelTimer(check)
+                    vertx.setTimer(50) {
+                        // Yet another connection of this client can have started on another node meanwhile
+                        val otherNodeId = sessionHandler.getClientNodeId(clientId)
+                        val started = sessionHandler.getClientStatus(clientId).let { it == SessionHandler.ClientStatus.CREATED || it == SessionHandler.ClientStatus.ONLINE }
+                        if (answered && started && attempt < 3 && otherNodeId != Monster.getClusterNodeId(vertx)
+                            && otherNodeId in Monster.getClusterNodeIds(vertx) && liveClients[clientId] === client) closeOnOtherNode(attempt + 1)
+                        else doDeploy()
+                    }
                 }
             }
 
@@ -241,16 +288,17 @@ class MqttClient(
                 // Deploying from there would make the new verticle a child of that deployment, so
                 // the new connection is deployed from this (the accepting connection's) context.
                 val callerContext = vertx.orCreateContext
-                previous.takeOver().onComplete { callerContext.runOnContext { doDeploy() } }
-            } else if (clientId.isNotEmpty() && sessionHandler.isConnected(clientId)) {
-                // Connected on another cluster node
-                logger.info("Client [$clientId] Already connected - disconnecting existing session before deploying new connection")
-                val payload = JsonObject().put(Const.COMMAND_KEY, Const.COMMAND_DISCONNECT).put("Reason", "Duplicate client ID connected")
-                vertx.eventBus().request<JsonObject>(getCommandAddress(clientId), payload).onComplete { _ ->
-                    vertx.setTimer(50) {
-                        doDeploy()
+                previous.takeOver().onComplete {
+                    callerContext.runOnContext {
+                        // The previous connection may itself have been waiting for another node
+                        val nodeId = sessionHandler.getClientNodeId(clientId)
+                        if (nodeId != null && nodeId != Monster.getClusterNodeId(vertx) && sessionHandler.isConnected(clientId)) closeOnOtherNode()
+                        else doDeploy()
                     }
                 }
+            } else if (clientId.isNotEmpty() && sessionHandler.isConnected(clientId)) {
+                // Connected on another cluster node
+                closeOnOtherNode()
             } else {
                 doDeploy()
             }
@@ -517,6 +565,9 @@ class MqttClient(
             return
         }
 
+        // Fails if the client has already closed the connection, the session is not touched then
+        endpoint.exceptionHandler(::exceptionHandler)
+
         sessionHandler.cancelSessionExpiry(clientId)
         if (cleanStartRequested) {
             // Clean Start ends the existing session, a will still waiting for its delay is published
@@ -528,7 +579,6 @@ class MqttClient(
         sessionHandler.setActiveClientInstance(clientId, instanceId)
 
         run {
-            endpoint.exceptionHandler(::exceptionHandler)
             socket?.drainHandler { flushQoS0() }
             endpoint.pingHandler { pingHandler() }
             endpoint.subscribeHandler(::subscribeHandler)
@@ -594,9 +644,6 @@ class MqttClient(
             } else {
                 logger.severe("Client [$clientId] Already deployed [${Utils.getCurrentFunctionName()}]")
             }
-
-            // Set last will
-            sessionHandler.setLastWill(clientId, endpoint.will())
 
             // Authentication check
             if (userManager.isUserManagementEnabled()) {
@@ -878,7 +925,9 @@ class MqttClient(
             information.put("KeepAliveTimeSeconds", endpoint.keepAliveTimeSeconds())
             information.put("clientAddress", endpoint.remoteAddress().toString())
             information.put("sessionExpiryInterval", if (isMqtt5) sessionExpiryInterval else endpoint.keepAliveTimeSeconds().toLong())
-            sessionHandler.setClient(clientId, cleanSession, information).onComplete {
+            val lastWill = allowedLastWill()
+            if (lastWill != null && willDelay() > 0) information.put(WILL_DELAY, willDelay())
+            sessionHandler.setClient(clientId, cleanSession, information, lastWill).onComplete {
                 if (endpoint.isConnected) {
                     // Now safe to mark as ready for new messages
                     ready = true
@@ -961,7 +1010,9 @@ class MqttClient(
 
         liveClients.remove(clientId, this)
         val cleanup: Future<Void>
-        val isCurrent = sessionHandler.isActiveClientInstance(clientId, instanceId)
+        // After a hang of this node, the client can be connected to another one already
+        val isOnThisNode = sessionHandler.getClientNodeId(clientId).let { it == null || it == Monster.getClusterNodeId(vertx) }
+        val isCurrent = sessionHandler.isActiveClientInstance(clientId, instanceId) && isOnThisNode
         if (isCurrent) {
             sessionHandler.clearActiveClientInstance(clientId, instanceId)
             val isPersistent = if (isMqtt5) sessionExpiryInterval > 0L else !cleanStartRequested
@@ -1196,10 +1247,16 @@ class MqttClient(
                 message.reply(getConnectionStatistics())
             }
             Const.COMMAND_DISCONNECT -> {
+                if (command.getString(NEW_NODE_KEY) == Monster.getClusterNodeId(vertx)) {
+                    // Meant for the previous connection on another node. It can arrive much later when a node hangs.
+                    logger.info("Client [$clientId] Ignored a late disconnect command for the previous connection")
+                    message.reply(JsonObject().put("Connected", endpoint.isConnected))
+                    return
+                }
                 val reason = command.getString("Reason")
                 logger.info("Client [$clientId] Disconnect command received" + (reason?.let { ": $it" } ?: "") + " [${Utils.getCurrentFunctionName()}]")
-                closeConnection()
-                message.reply(JsonObject().put("Connected", false))
+                // The client connects to another node after the reply, so the session must be written before
+                closeConnection().onComplete { message.reply(JsonObject().put("Connected", false)) }
             }
             else -> {
                 logger.warning("Client [$clientId] Received unknown command [$key] [${Utils.getCurrentFunctionName()}]")
@@ -2098,11 +2155,15 @@ class MqttClient(
     // Last will
     // -----------------------------------------------------------------------------------------------------------------
 
-    private fun sendLastWill() {
-        if (!connectionAccepted) {
-            logger.fine { "Client [$clientId] Connection was not accepted - skipping Last Will" }
-            return
-        }
+    /**
+     * MQTT v5: the will is published when the Will Delay Interval has passed or the session ends,
+     * whichever happens first (MQTT 5.0 §3.1.3.2.2). With a Session Expiry of 0 the session ends
+     * with the connection, so the will is published immediately.
+     */
+    private fun willDelay(): Long = if (isMqtt5) minOf(willDelayInterval, sessionExpiryInterval) else 0L
+
+    /** The last will as it is to be published, or null if there is none or the client must not publish it. */
+    private fun allowedLastWill(): BrokerMessage? {
         endpoint.will()?.let { will ->
             if (will.isWillFlag) {
                 val willMsg = BrokerMessage(clientId, will)
@@ -2111,13 +2172,13 @@ class MqttClient(
                 // System topic restriction
                 if (topicName.startsWith(Const.SYS_TOPIC_NAME)) {
                     logger.warning("Client [$clientId] Last Will for system topic [$topicName] not allowed!")
-                    return
+                    return null
                 }
 
                 // MQTT spec §3.3.2.1: MUST NOT contain wildcards
                 if (topicName.contains('+') || topicName.contains('#')) {
                     logger.warning("Client [$clientId] Last Will topic [$topicName] contains wildcards!")
-                    return
+                    return null
                 }
 
                 // Virtual topic trees: a will to a virtual path is written through like a normal publish
@@ -2127,7 +2188,7 @@ class MqttClient(
                     val resolution = vtResolver.publish(topicName)
                     if (resolution.reject != null) {
                         logger.warning("Client [$clientId] Last Will to virtual topic [$topicName] rejected: ${resolution.reject}")
-                        return
+                        return null
                     }
                     canonicalTopic = resolution.canonical ?: topicName
                 }
@@ -2143,7 +2204,7 @@ class MqttClient(
                 }
                 if (!canPublish) {
                     logger.warning("Client [$clientId] Last Will publish DENIED for [$topicName] - user [$username] lacks permission")
-                    return
+                    return null
                 }
 
                 // Topic schema policy validation
@@ -2154,24 +2215,31 @@ class MqttClient(
                         val result = nsEntry.validator.validate(msg.getPayloadAsString())
                         if (!result.valid) {
                             logger.warning("Client [$clientId] Last Will publish REJECTED by schema for [$topicName]: ${result.errorDetail}")
-                            return
+                            return null
                         }
                     }
                 }
 
-                // MQTT v5: the will is published when the Will Delay Interval has passed or the
-                // session ends, whichever happens first (MQTT 5.0 §3.1.3.2.2). With a Session
-                // Expiry of 0 the session ends now, so the will is published immediately.
-                val delay = if (isMqtt5) minOf(willDelayInterval, sessionExpiryInterval) else 0L
-                if (delay > 0) {
-                    logger.info("Client [$clientId] Will Delay Interval: ${delay}s - scheduling Last Will")
-                    sessionHandler.scheduleWill(clientId, msg, delay)
-                } else {
-                    // No delay - publish immediately
-                    logger.fine { "Client [$clientId] Sending Last-Will message [${Utils.getCurrentFunctionName()}]" }
-                    sessionHandler.publishMessage(msg)
-                }
+                return msg
             }
+        }
+        return null
+    }
+
+    private fun sendLastWill() {
+        if (!connectionAccepted) {
+            logger.fine { "Client [$clientId] Connection was not accepted - skipping Last Will" }
+            return
+        }
+        val msg = allowedLastWill() ?: return
+        val delay = willDelay()
+        if (delay > 0) {
+            logger.info("Client [$clientId] Will Delay Interval: ${delay}s - scheduling Last Will")
+            sessionHandler.scheduleWill(clientId, msg, delay)
+        } else {
+            // No delay - publish immediately
+            logger.fine { "Client [$clientId] Sending Last-Will message [${Utils.getCurrentFunctionName()}]" }
+            sessionHandler.publishMessage(msg)
         }
     }
 

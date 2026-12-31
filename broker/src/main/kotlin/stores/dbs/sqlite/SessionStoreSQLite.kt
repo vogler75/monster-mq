@@ -6,6 +6,7 @@ import at.rocworks.data.BrokerMessage
 import at.rocworks.data.MqttSubscription
 import at.rocworks.stores.ISessionStoreSync
 import at.rocworks.stores.SessionStoreType
+import at.rocworks.stores.WILL_DELAY
 import io.netty.handler.codec.mqtt.MqttQoS
 import io.vertx.core.AbstractVerticle
 import io.vertx.core.Future
@@ -144,7 +145,10 @@ class SessionStoreSQLite(
     }
 
     override fun iterateConnectedClients(callback: (clientId: String, nodeId: String) -> Unit) {
-        logger.warning("iterateConnectedClients feature not implemented yet for SQLite [${Utils.getCurrentFunctionName()}]")
+        sqlClient.executeQueryDirect("SELECT client_id, node_id FROM $sessionsTableName WHERE connected = 1").forEach { row ->
+            val rowObj = row as JsonObject
+            callback(rowObj.getString("client_id"), rowObj.getString("node_id") ?: "")
+        }
     }
 
     override fun iterateAllSessions(callback: (clientId: String, nodeId: String, connected: Boolean, cleanSession: Boolean) -> Unit) {
@@ -164,8 +168,8 @@ class SessionStoreSQLite(
         }
     }
 
-    override fun iterateNodeClients(nodeId: String, callback: (clientId: String, cleanSession: Boolean, lastWill: BrokerMessage) -> Unit) {
-        val sql = "SELECT client_id, clean_session, last_will_topic, last_will_message, last_will_qos, last_will_retain FROM $sessionsTableName WHERE node_id = ?"
+    override fun iterateNodeClients(nodeId: String, callback: (clientId: String, cleanSession: Boolean, lastWill: BrokerMessage?, willDelay: Long) -> Unit) {
+        val sql = "SELECT client_id, clean_session, last_will_topic, last_will_message, last_will_qos, last_will_retain, information FROM $sessionsTableName WHERE node_id = ? AND connected = 1"
         val params = JsonArray().add(nodeId)
         try {
             val results = sqlClient.executeQueryDirect(sql, params)
@@ -173,39 +177,18 @@ class SessionStoreSQLite(
                 val rowObj = row as JsonObject
                 val clientId = rowObj.getString("client_id")
                 val cleanSession = rowObj.readBoolean("clean_session", false)
-
-                // Reconstruct last will message
-                val lastWillTopic = rowObj.getString("last_will_topic")
-                val lastWill = if (lastWillTopic != null) {
-                    val payload = rowObj.getBinary("last_will_message") ?: ByteArray(0)
-                    val qos = rowObj.getInteger("last_will_qos", 0)
-                    val retain = rowObj.readBoolean("last_will_retain", false)
+                val lastWill = rowObj.getString("last_will_topic")?.let { topic ->
                     BrokerMessage(
-                        messageUuid = "",
-                        messageId = 0,
-                        topicName = lastWillTopic,
-                        payload = payload,
-                        qosLevel = qos,
-                        isRetain = retain,
-                        isQueued = false,
+                        topicName = topic,
+                        payload = rowObj.getBinary("last_will_message") ?: ByteArray(0),
+                        qosLevel = rowObj.getInteger("last_will_qos", 0),
+                        isRetain = rowObj.readBoolean("last_will_retain", false),
                         clientId = clientId,
-                        isDup = false
-                    )
-                } else {
-                    BrokerMessage(
-                        messageUuid = "",
-                        messageId = 0,
-                        topicName = "",
-                        payload = ByteArray(0),
-                        qosLevel = 0,
-                        isRetain = false,
-                        isQueued = false,
-                        clientId = clientId,
-                        isDup = false
+                        isWill = true
                     )
                 }
-
-                callback(clientId, cleanSession, lastWill)
+                val information = rowObj.getString("information")?.let { JsonObject(it) }
+                callback(clientId, cleanSession, lastWill, information?.getLong(WILL_DELAY) ?: 0L)
             }
         } catch (e: Exception) {
             logger.warning("Error fetching node clients: ${e.message}")
@@ -233,9 +216,9 @@ class SessionStoreSQLite(
         logger.finest { "Client [$clientId] session stored successfully. Rows affected: $result" }
     }
 
-    override fun setConnected(clientId: String, connected: Boolean) {
-        val sql = "UPDATE $sessionsTableName SET connected = ?, update_time = CURRENT_TIMESTAMP WHERE client_id = ?"
-        val params = JsonArray().add(connected).add(clientId)
+    override fun setConnected(clientId: String, nodeId: String, connected: Boolean) {
+        val sql = "UPDATE $sessionsTableName SET connected = ?, update_time = CURRENT_TIMESTAMP WHERE client_id = ? AND node_id = ?"
+        val params = JsonArray().add(connected).add(clientId).add(nodeId)
         val result = sqlClient.executeUpdateSync(sql, params)
         logger.finest { "Client [$clientId] connection status updated to [$connected]. Rows affected: $result" }
     }
@@ -255,7 +238,7 @@ class SessionStoreSQLite(
 
     // Only a persistent session (clean_session = false) is "present": rows of clean sessions are
     // removed asynchronously on disconnect and must not make CONNACK report Session Present=1
-    // (3.1.1 [MQTT-3.1.2-6], 5.0 §3.1.2.11.2). A row created only by setLastWill has no clean_session.
+    // (3.1.1 [MQTT-3.1.2-6], 5.0 §3.1.2.11.2).
     override fun isPresent(clientId: String): Boolean {
         val sql = "SELECT client_id FROM $sessionsTableName WHERE client_id = ? AND clean_session = 0"
         val params = JsonArray().add(clientId)
@@ -268,22 +251,18 @@ class SessionStoreSQLite(
         logger.fine { "Setting last will for client [$clientId] [setLastWill]" }
 
         val sql = """
-            INSERT INTO $sessionsTableName (client_id, last_will_topic, last_will_message, last_will_qos, last_will_retain)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT (client_id) DO UPDATE
-            SET last_will_topic = excluded.last_will_topic,
-                last_will_message = excluded.last_will_message,
-                last_will_qos = excluded.last_will_qos,
-                last_will_retain = excluded.last_will_retain,
+            UPDATE $sessionsTableName
+            SET last_will_topic = ?, last_will_message = ?, last_will_qos = ?, last_will_retain = ?,
                 update_time = CURRENT_TIMESTAMP
+            WHERE client_id = ?
         """.trimIndent()
 
         val params = JsonArray()
-            .add(clientId)
             .add(message?.topicName)
             .add(message?.payload)
             .add(message?.qosLevel)
             .add(message?.isRetain)
+            .add(clientId)
 
         val result = sqlClient.executeUpdateSync(sql, params)
         logger.finest { "Last will for client [$clientId] stored successfully. Rows affected: $result" }
@@ -367,6 +346,24 @@ class SessionStoreSQLite(
         } catch (e: Exception) {
             logger.warning("Error fetching subscriptions for client deletion: ${e.message}")
         }
+    }
+
+    override fun endNodeSessions(nodeId: String, clientIds: List<String>) {
+        val ids = clientIds.joinToString { "?" }
+        fun params() = JsonArray().also { params -> clientIds.forEach { params.add(it) } }
+        sqlClient.executeUpdateSync(
+            "DELETE FROM $sessionsTableName WHERE client_id IN ($ids) AND node_id = ? AND clean_session = 1",
+            params().add(nodeId)
+        )
+        sqlClient.executeUpdateSync(
+            "DELETE FROM $subscriptionsTableName WHERE client_id IN ($ids) " +
+                "AND client_id NOT IN (SELECT client_id FROM $sessionsTableName)",
+            params()
+        )
+        sqlClient.executeUpdateSync(
+            "UPDATE $sessionsTableName SET connected = 0, update_time = CURRENT_TIMESTAMP WHERE client_id IN ($ids) AND node_id = ?",
+            params().add(nodeId)
+        )
     }
 
     override fun purgeSessions() {

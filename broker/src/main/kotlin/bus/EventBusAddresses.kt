@@ -39,10 +39,12 @@ object EventBusAddresses {
 
         // Client state management
         const val CLIENT_STATUS = "$CLUSTER_NS.client.status"
+        const val SESSIONS_LOST = "$CLUSTER_NS.sessions.lost"
 
         // Data replication (used by DataReplicator and SetMapReplicator)
         const val CLIENT_NODE_MAPPING = "$CLUSTER_NS.replication.client_node_mapping"
         const val TOPIC_NODE_MAPPING = "$CLUSTER_NS.replication.topic_node_mapping"
+        const val PERSISTENT_SESSIONS = "$CLUSTER_NS.replication.persistent_sessions"
 
         // Broadcast to all nodes in the cluster
         const val BROADCAST = "$CLUSTER_NS.bc"
@@ -55,6 +57,8 @@ object EventBusAddresses {
     object Node {
         fun messages(nodeId: String) = "$NODE_NS.msg.$nodeId"
         fun commands(deploymentId: String) = "$NODE_NS.cmd.$deploymentId"
+        fun releaseClient(nodeId: String) = "$NODE_NS.client.release.$nodeId"
+        fun clientMoved(nodeId: String) = "$NODE_NS.client.moved.$nodeId"
         fun metrics(nodeId: String) = "$NODE_NS.metrics.$nodeId"
         fun metricsAndReset(nodeId: String) = "$NODE_NS.metrics.reset.$nodeId"
         fun sessionMetrics(nodeId: String, clientId: String) = "$NODE_NS.session.metrics.$nodeId.$clientId"

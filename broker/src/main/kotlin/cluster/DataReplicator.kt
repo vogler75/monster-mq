@@ -23,6 +23,7 @@ class DataReplicator<T>(
 ) {
     private val logger: Logger = Utils.getLogger(DataReplicator::class.java)
     private val localData = ConcurrentHashMap<String, T>()
+    private val ownChanges = OwnChanges()
 
     // Event types for data synchronization
     enum class EventType {
@@ -63,7 +64,13 @@ class DataReplicator<T>(
      * Put a key-value pair and replicate to all nodes
      */
     fun put(key: String, value: T): T? {
-        val previous = localData.put(key, value)
+        val number = ownChanges.next()
+        var previous: T? = null
+        localData.compute(key) { _, old ->
+            previous = old
+            ownChanges.mark(key, number)
+            value
+        }
 
         // Broadcast to other nodes
         val event = JsonObject()
@@ -71,10 +78,18 @@ class DataReplicator<T>(
             .put("key", key)
             .put("value", serializeValue(value))
 
-        vertx.eventBus().publish(eventBusAddress, event)
+        vertx.eventBus().publish(eventBusAddress, ownChanges.sign(event, number))
         logger.finest { "Put [$key] and broadcasted to cluster" }
 
         return previous
+    }
+
+    /**
+     * Add a value on this node only, for data that every node loads from the shared database.
+     * A value that was replicated in the meantime is newer and stays.
+     */
+    fun putLoaded(key: String, value: T) {
+        localData.putIfAbsent(key, value)
     }
 
     /**
@@ -86,7 +101,13 @@ class DataReplicator<T>(
      * Remove a key and replicate to all nodes
      */
     fun remove(key: String): T? {
-        val removed = localData.remove(key)
+        val number = ownChanges.next()
+        var removed: T? = null
+        localData.computeIfPresent(key) { _, old ->
+            removed = old
+            ownChanges.mark(key, number)
+            null
+        }
 
         if (removed != null) {
             // Broadcast to other nodes
@@ -94,7 +115,7 @@ class DataReplicator<T>(
                 .put("eventType", EventType.REMOVE.name)
                 .put("key", key)
 
-            vertx.eventBus().publish(eventBusAddress, event)
+            vertx.eventBus().publish(eventBusAddress, ownChanges.sign(event, number))
             logger.finest { "Removed [$key] and broadcasted to cluster" }
         }
 
@@ -105,13 +126,14 @@ class DataReplicator<T>(
      * Clear all entries and replicate to all nodes
      */
     fun clear() {
+        ownChanges.forgetAll()
         localData.clear()
 
         // Broadcast to other nodes
         val event = JsonObject()
             .put("eventType", EventType.CLEAR.name)
 
-        vertx.eventBus().publish(eventBusAddress, event)
+        vertx.eventBus().publish(eventBusAddress, ownChanges.sign(event, ownChanges.next()))
         logger.fine { "Cleared all entries and broadcasted to cluster" }
     }
 
@@ -119,15 +141,39 @@ class DataReplicator<T>(
      * Put all entries from a map and replicate to all nodes
      */
     fun putAll(map: Map<String, T>) {
-        localData.putAll(map)
+        val number = ownChanges.next()
+        map.forEach { (key, value) ->
+            localData.compute(key) { _, _ ->
+                ownChanges.mark(key, number)
+                value
+            }
+        }
 
         // Broadcast batch update to other nodes
         val event = JsonObject()
             .put("eventType", EventType.BATCH.name)
             .put("batch", JsonObject(map.mapValues { serializeValue(it.value) }))
 
-        vertx.eventBus().publish(eventBusAddress, event)
+        vertx.eventBus().publish(eventBusAddress, ownChanges.sign(event, number))
         logger.fine { "Put ${map.size} entries and broadcasted to cluster" }
+    }
+
+    /**
+     * Remove all entries with a value on this node only, for an event that every node handles itself.
+     * An entry that gets another value in the meantime stays.
+     */
+    fun removeValueLocally(value: T): Boolean {
+        var removed = false
+        localData.keys.forEach { key ->
+            localData.computeIfPresent(key) { _, current ->
+                if (current == value) {
+                    removed = true
+                    ownChanges.forget(key)
+                    null
+                } else current
+            }
+        }
+        return removed
     }
 
     /**
@@ -149,7 +195,7 @@ class DataReplicator<T>(
     /**
      * Get all keys
      */
-    fun keys(): Set<String> = localData.keys.toSet()
+    fun keys(): Set<String> = HashSet(localData.keys) // toSet() can fail while an entry is removed
 
     /**
      * Get all values
@@ -159,7 +205,7 @@ class DataReplicator<T>(
     /**
      * Get all entries
      */
-    fun entries(): Set<Map.Entry<String, T>> = localData.entries.toSet()
+    fun entries(): Set<Map.Entry<String, T>> = HashSet(localData.entries)
 
     /**
      * Check if a key exists
@@ -200,7 +246,7 @@ class DataReplicator<T>(
                 val key = event.getString("key")
                 val value = deserializeValue(event.getValue("value"))
                 if (key != null && value != null) {
-                    localData[key] = value
+                    localData.compute(key) { _, current -> if (ownChanges.isOutdated(event, key)) current else value }
                     logger.finest { "Received PUT event for key [$key]" }
                 }
             }
@@ -208,13 +254,13 @@ class DataReplicator<T>(
             EventType.REMOVE -> {
                 val key = event.getString("key")
                 if (key != null) {
-                    localData.remove(key)
+                    localData.compute(key) { _, current -> if (ownChanges.isOutdated(event, key)) current else null }
                     logger.finest { "Received REMOVE event for key [$key]" }
                 }
             }
 
             EventType.CLEAR -> {
-                localData.clear()
+                if (!ownChanges.isOwn(event)) localData.clear()
                 logger.fine { "Received CLEAR event" }
             }
 
@@ -224,7 +270,7 @@ class DataReplicator<T>(
                     batch.forEach { entry ->
                         val value = deserializeValue(entry.value)
                         if (value != null) {
-                            localData[entry.key] = value
+                            localData.compute(entry.key) { key, current -> if (ownChanges.isOutdated(event, key)) current else value }
                         }
                     }
                     logger.fine { "Received BATCH event with ${batch.size()} entries" }

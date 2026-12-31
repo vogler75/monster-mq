@@ -52,7 +52,7 @@ class SessionStoreAsync(private val store: ISessionStoreSync): AbstractVerticle(
         })
     }
 
-    override fun iterateNodeClients(nodeId: String, callback: (clientId: String, cleanSession: Boolean, lastWill: BrokerMessage) -> Unit): Future<Void> {
+    override fun iterateNodeClients(nodeId: String, callback: (clientId: String, cleanSession: Boolean, lastWill: BrokerMessage?, willDelay: Long) -> Unit): Future<Void> {
         return dbExecutor.executeBlocking(Callable {
             store.iterateNodeClients(nodeId, callback)
             null
@@ -80,9 +80,9 @@ class SessionStoreAsync(private val store: ISessionStoreSync): AbstractVerticle(
         })
     }
 
-    override fun setConnected(clientId: String, connected: Boolean): Future<Void> {
+    override fun setConnected(clientId: String, nodeId: String, connected: Boolean): Future<Void> {
         return dbExecutor.executeBlocking(Callable {
-            store.setConnected(clientId, connected)
+            store.setConnected(clientId, nodeId, connected)
             null
         })
     }
@@ -116,6 +116,13 @@ class SessionStoreAsync(private val store: ISessionStoreSync): AbstractVerticle(
     override fun delClient(clientId: String, callback: (MqttSubscription)->Unit): Future<Void> {
         return dbExecutor.executeBlocking(Callable {
             store.delClient(clientId, callback)
+            null
+        })
+    }
+
+    override fun endNodeSessions(nodeId: String, clientIds: List<String>): Future<Void> {
+        return dbExecutor.executeBlocking(Callable {
+            store.endNodeSessions(nodeId, clientIds)
             null
         })
     }

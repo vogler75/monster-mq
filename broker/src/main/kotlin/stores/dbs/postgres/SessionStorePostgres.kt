@@ -7,6 +7,7 @@ import at.rocworks.data.MqttSubscription
 import at.rocworks.stores.DatabaseConnection
 import at.rocworks.stores.ISessionStoreSync
 import at.rocworks.stores.SessionStoreType
+import at.rocworks.stores.WILL_DELAY
 import io.netty.handler.codec.mqtt.MqttQoS
 import io.vertx.core.AbstractVerticle
 import io.vertx.core.Future
@@ -21,6 +22,10 @@ class SessionStorePostgres(
     private val schema: String? = null
 ): AbstractVerticle(), ISessionStoreSync {
     private val logger = Utils.getLogger(this::class.java)
+
+    private companion object {
+        const val MAX_ATTEMPTS = 5 // for one client, after a conflict
+    }
 
     private val sessionsTableName = "sessions"
     private val subscriptionsTableName = "subscriptions"
@@ -172,12 +177,10 @@ class SessionStorePostgres(
                     }
                 }
                 connection.commit()
-            } ?: run {
-                logger.severe("Iterating connected clients not possible without database connection! [${Utils.getCurrentFunctionName()}]")
-            }
+            } ?: throw SQLException("No database connection")
         } catch (e: SQLException) {
-            logger.warning("Error at fetching connected clients [${e.message}] [${Utils.getCurrentFunctionName()}]")
             try { db.connection?.rollback() } catch (_: Exception) {}
+            throw e
         }
     }
 
@@ -206,45 +209,38 @@ class SessionStorePostgres(
         }
     }
 
-    override fun iterateNodeClients(nodeId: String, callback: (clientId: String, cleanSession: Boolean, lastWill: BrokerMessage) -> Unit) {
+    override fun iterateNodeClients(nodeId: String, callback: (clientId: String, cleanSession: Boolean, lastWill: BrokerMessage?, willDelay: Long) -> Unit) {
         try {
             db.connection?.let { connection ->
-                ("SELECT client_id, clean_session, last_will_topic, last_will_message, last_will_qos, last_will_retain "+
-                "FROM $sessionsTableName WHERE node_id = ?").let { sql ->
+                ("SELECT client_id, clean_session, last_will_topic, last_will_message, last_will_qos, last_will_retain, information "+
+                "FROM $sessionsTableName WHERE node_id = ? AND connected = TRUE").let { sql ->
                     connection.prepareStatement(sql).use { preparedStatement ->
                         preparedStatement.setString(1, nodeId)
                         val resultSet = preparedStatement.executeQuery()
                         while (resultSet.next()) {
                             val clientId = resultSet.getString(1)
                             val cleanSession = resultSet.getBoolean(2)
-                            val topic = resultSet.getString(3)
-                            val payload = resultSet.getBytes(4)
-                            val qos = resultSet.getInt(5)
-                            val retained = resultSet.getBoolean(6)
-                            callback(
-                                clientId,
-                                cleanSession,
+                            val topic: String? = resultSet.getString(3)
+                            val lastWill = topic?.let {
                                 BrokerMessage(
-                                    messageId = 0,
-                                    topicName = topic,
-                                    payload = payload,
-                                    qosLevel = qos,
-                                    isRetain = retained,
-                                    isDup = false,
-                                    isQueued = false,
-                                    clientId = clientId
+                                    topicName = it,
+                                    payload = resultSet.getBytes(4) ?: ByteArray(0),
+                                    qosLevel = resultSet.getInt(5),
+                                    isRetain = resultSet.getBoolean(6),
+                                    clientId = clientId,
+                                    isWill = true
                                 )
-                            )
+                            }
+                            val information = resultSet.getString(7)?.let { JsonObject(it) }
+                            callback(clientId, cleanSession, lastWill, information?.getLong(WILL_DELAY) ?: 0L)
                         }
                     }
                 }
                 connection.commit()
-            } ?: run {
-                logger.severe("Iterating node clients not possible without database connection! [${Utils.getCurrentFunctionName()}]")
-            }
+            } ?: throw SQLException("No database connection")
         } catch (e: SQLException) {
-            logger.warning("Error at fetching node clients [${e.message}] [${Utils.getCurrentFunctionName()}]")
             try { db.connection?.rollback() } catch (_: Exception) {}
+            throw e
         }
     }
 
@@ -268,20 +264,21 @@ class SessionStorePostgres(
                     preparedStatement.executeUpdate()
                 }
                 connection.commit()
-            }
+            } ?: throw SQLException("No database connection")
         } catch (e: SQLException) {
-            logger.warning("Error at inserting client [${e.message}] SQL: [$sql] [${Utils.getCurrentFunctionName()}]")
             try { db.connection?.rollback() } catch (_: Exception) {}
+            throw e
         }
     }
 
-    override fun setConnected(clientId: String, connected: Boolean) {
-        val sql = "UPDATE $sessionsTableName SET connected = ?, update_time = CURRENT_TIMESTAMP WHERE client_id = ?"
+    override fun setConnected(clientId: String, nodeId: String, connected: Boolean) {
+        val sql = "UPDATE $sessionsTableName SET connected = ?, update_time = CURRENT_TIMESTAMP WHERE client_id = ? AND node_id = ?"
         try {
             db.connection?.let { connection ->
                 connection.prepareStatement(sql).use { preparedStatement ->
                     preparedStatement.setBoolean(1, connected)
                     preparedStatement.setString(2, clientId)
+                    preparedStatement.setString(3, nodeId)
                     preparedStatement.executeUpdate()
                 }
                 connection.commit()
@@ -315,7 +312,7 @@ class SessionStorePostgres(
 
     // Only a persistent session (clean_session = false) is "present": rows of clean sessions are
     // removed asynchronously on disconnect and must not make CONNACK report Session Present=1
-    // (3.1.1 [MQTT-3.1.2-6], 5.0 §3.1.2.11.2). A row created only by setLastWill has no clean_session.
+    // (3.1.1 [MQTT-3.1.2-6], 5.0 §3.1.2.11.2).
     override fun isPresent(clientId: String): Boolean {
         val sql = "SELECT client_id FROM $sessionsTableName WHERE client_id = ? AND clean_session = FALSE"
         try {
@@ -353,10 +350,10 @@ class SessionStorePostgres(
                     preparedStatement.executeUpdate()
                 }
                 connection.commit()
-            }
+            } ?: throw SQLException("No database connection")
         } catch (e: SQLException) {
-            logger.warning("Error at setting last will [${e.message}] SQL: [$sql] [${Utils.getCurrentFunctionName()}]")
             try { db.connection?.rollback() } catch (_: Exception) {}
+            throw e
         }
     }
 
@@ -410,8 +407,10 @@ class SessionStorePostgres(
     }
 
     override fun delClient(clientId: String, callback: (MqttSubscription)->Unit) {
-        try {
-            db.connection?.let { connection ->
+        for (attempt in 1..MAX_ATTEMPTS) {
+            try {
+                val connection = db.connection ?: return
+                val subscriptions = ArrayList<MqttSubscription>()
                 "DELETE FROM $subscriptionsTableName WHERE client_id = ? RETURNING topic, qos".let { sql ->
                     connection.prepareStatement(sql).use { preparedStatement ->
                         preparedStatement.setString(1, clientId)
@@ -420,7 +419,7 @@ class SessionStorePostgres(
                             val topic = resultSet.getArray(1).array
                             val qos = MqttQoS.valueOf(resultSet.getInt(2))
                             if (topic is Array<*>)
-                                callback(MqttSubscription(clientId, topic.joinToString("/"), qos))
+                                subscriptions.add(MqttSubscription(clientId, topic.joinToString("/"), qos))
                         }
                     }
                 }
@@ -434,11 +433,62 @@ class SessionStorePostgres(
                 }
 
                 connection.commit()
+                subscriptions.forEach(callback)
+                return
+            } catch (e: SQLException) {
+                try { db.connection?.rollback() } catch (_: Exception) {}
+                if (!isConflict(e) || attempt == MAX_ATTEMPTS) {
+                    logger.warning("Error at removing client [${e.message}] [${Utils.getCurrentFunctionName()}]")
+                    return
+                }
+                Thread.sleep(10L * attempt)
             }
+        }
+    }
 
+    /** Class 40: serialization failure or deadlock, the transaction can run again. */
+    private fun isConflict(e: SQLException) = e.sqlState?.startsWith("40") == true
+
+    override fun endNodeSessions(nodeId: String, clientIds: List<String>) {
+        // The clients are just connecting to other nodes, so each change is committed on its own
+        val onNode = "client_id = ANY (?) AND node_id = ?"
+        updateClients("DELETE FROM $sessionsTableName WHERE $onNode AND clean_session = TRUE", clientIds, nodeId)
+        updateClients(
+            "DELETE FROM $subscriptionsTableName s WHERE s.client_id = ANY (?) " +
+                "AND NOT EXISTS (SELECT 1 FROM $sessionsTableName sess WHERE sess.client_id = s.client_id)",
+            clientIds
+        )
+        updateClients(
+            "UPDATE $sessionsTableName SET connected = FALSE, update_time = CURRENT_TIMESTAMP WHERE $onNode AND connected = TRUE",
+            clientIds, nodeId
+        )
+    }
+
+    /**
+     * Run and commit a statement for many clients. After a conflict with another transaction it runs again
+     * for each half of the clients: while many of them reconnect, a statement for all could conflict every time.
+     */
+    private fun updateClients(sql: String, clientIds: List<String>, nodeId: String? = null, attempt: Int = 1) {
+        if (clientIds.isEmpty()) return
+        val connection = db.connection ?: throw SQLException("No database connection")
+        try {
+            connection.prepareStatement(sql).use { ps ->
+                ps.setArray(1, connection.createArrayOf("text", clientIds.toTypedArray()))
+                nodeId?.let { ps.setString(2, it) }
+                ps.executeUpdate()
+            }
+            connection.commit()
         } catch (e: SQLException) {
-            logger.warning("Error at removing client [${e.message}] [${Utils.getCurrentFunctionName()}]")
-            try { db.connection?.rollback() } catch (_: Exception) {}
+            try { connection.rollback() } catch (_: SQLException) {}
+            // 54000: MonsterDB limits the size of a transaction
+            if (!isConflict(e) && !(e.sqlState == "54000" && clientIds.size > 1)) throw e
+            if (clientIds.size > 1) {
+                clientIds.chunked((clientIds.size + 1) / 2).forEach { updateClients(sql, it, nodeId) }
+            } else {
+                if (attempt == MAX_ATTEMPTS) throw e
+                Thread.sleep(10L * attempt)
+                updateClients(sql, clientIds, nodeId, attempt + 1)
+            }
         }
     }
 

@@ -2,7 +2,7 @@ package at.rocworks.handlers
 
 import at.rocworks.Monster
 import at.rocworks.Utils
-import at.rocworks.data.BrokerMessage
+import com.hazelcast.cluster.Member
 import com.hazelcast.cluster.MembershipEvent
 import com.hazelcast.cluster.MembershipListener
 import com.hazelcast.map.IMap
@@ -87,6 +87,7 @@ class HealthHandler(
 
             logger.info("Cluster local: ${cluster.localMember.address} members: ${cluster.members.joinToString(", ") { it.address.toString() }}")
 
+            var leaderAgain = false
             vertx.executeBlocking(java.util.concurrent.Callable<Void> {
                 try {
                     val map = instance.getMap<String, String>(CLUSTER_MAP)
@@ -138,7 +139,8 @@ class HealthHandler(
                     }, true)
 
                     // Try to become leader
-                    tryToBecomeLeader(map)
+                    val initialized = map.containsKey(BIRTH_KEY)
+                    leaderAgain = tryToBecomeLeader(map) && initialized
                 } catch (e: Exception) {
                     logger.severe("Failed during cluster health check initialization: ${e.message}")
                 }
@@ -153,6 +155,8 @@ class HealthHandler(
                             memberRemovedHandler(event)
                         }
                     })
+                    // The previous leader may have failed before it cleaned up after other nodes
+                    if (leaderAgain) cleanUpFailedNodes()
                     startPromise.complete()
                 } else {
                     startPromise.fail(result.cause())
@@ -163,28 +167,35 @@ class HealthHandler(
         }
     }
 
+    /** Sessions and the leader entry have the name of a node, as in [Monster.getClusterNodeId]. */
+    private fun nodeIdOf(member: Member) = member.getAttribute("nodeName") ?: member.uuid.toString()
+
     private fun memberAddedHandler(event: MembershipEvent) {
-        val nodeId = event.member.uuid.toString()
-        logger.info("Cluster member added: $nodeId")
+        logger.info("Cluster member added: ${nodeIdOf(event.member)} [${event.member.uuid}]")
     }
 
     private fun memberRemovedHandler(event: MembershipEvent) {
-        val nodeId = event.member.uuid.toString()
-        logger.info("Cluster member removed: $nodeId")
-        if (nodeId == Monster.getClusterNodeId(vertx)) {
+        val nodeId = nodeIdOf(event.member)
+        logger.info("Cluster member removed: $nodeId [${event.member.uuid}]")
+        if (event.member.localMember()) {
             logger.warning("We got removed from the cluster!")
             exitProcess(-1) // TODO: handle this properly
+        } else if (nodeId in Monster.getClusterNodeIds(vertx)) {
+            // Restarted before the cluster noticed the failure, its clients are already connected again
+            logger.warning("Node [$nodeId] is already back in the cluster, its sessions are left alone")
         } else {
+            sessionHandler.handleNodeFailure(nodeId)
             clusterDataMap?.let { map ->
                 vertx.executeBlocking(java.util.concurrent.Callable<Void> {
                     try {
-                        if (map.remove(LEADER_KEY, nodeId)) { // remove leader if it was the removed node
-                            tryToBecomeLeader(map)
-                        }
+                        val wasLeader = map.remove(LEADER_KEY, nodeId)
+                        val becameLeader = (wasLeader || map[LEADER_KEY] == null) && tryToBecomeLeader(map)
                         if (areWeTheLeader(map)) {
                             logger.info("We are the leader - handling dead node [$nodeId] session cleanup")
                             vertx.runOnContext {
                                 handleDeadNodeCleanup(nodeId)
+                                // The previous leader may have left other failed nodes behind
+                                if (becameLeader) cleanUpFailedNodes(nodeId)
                             }
                         }
                     } catch (e: Exception) {
@@ -196,7 +207,7 @@ class HealthHandler(
         }
     }
 
-    private fun tryToBecomeLeader(map: IMap<String, String>) {
+    private fun tryToBecomeLeader(map: IMap<String, String>): Boolean {
         val nodeId = Monster.getClusterNodeId(vertx) // clusterManager!!.hazelcastInstance.cluster.localMember.uuid.toString()
         logger.info("Attempting to become leader. Current nodeId: $nodeId")
         val birth = map.putIfAbsent(BIRTH_KEY, System.currentTimeMillis().toString())
@@ -204,7 +215,9 @@ class HealthHandler(
         val currentLeader = map.get(LEADER_KEY)
         logger.info("Leader election result - Previous leader value: $leader, Current nodeId: $nodeId, Map value after putIfAbsent: $currentLeader")
         cachedLeaderNodeId = currentLeader
-        if (leader == null) {
+        // The entry can still have our name from before a restart
+        val weAreLeader = leader == null || leader == nodeId
+        if (weAreLeader) {
             logger.info("Successfully became leader!")
             vertx.runOnContext {
                 weBecameTheLeader(birth == null)
@@ -212,6 +225,7 @@ class HealthHandler(
         } else {
             logger.info("Another node is already the leader: $leader")
         }
+        return weAreLeader
     }
 
     private fun weBecameTheLeader(first: Boolean) {
@@ -235,34 +249,16 @@ class HealthHandler(
         return nodeId == map[LEADER_KEY]
     }
 
-    private fun handleDeadNodeCleanup(deadNodeId: String) {
-        logger.info("Processing dead node [$deadNodeId] - cleaning up sessions")
-
-        sessionHandler.iterateNodeClients(deadNodeId) { clientId, cleanSession, will ->
-            logger.fine { "Processing client [$clientId] from dead node [$deadNodeId], cleanSession=[$cleanSession]" }
-
-            // Publish last will message if present
-            if (will.topicName.isNotEmpty()) {
-                logger.info("Publishing last will for client [$clientId]: [${will.topicName}]")
-                sessionHandler.publishMessage(will)
-            }
-
-            if (cleanSession) {
-                // Clean sessions: Remove from database completely
-                logger.info("Removing clean session client [$clientId] from dead node [$deadNodeId]")
-                sessionHandler.delClient(clientId)
-            } else {
-                // Persistent sessions: Mark as offline in database (connected=false)
-                logger.info("Marking persistent session client [$clientId] as offline from dead node [$deadNodeId]")
-                sessionHandler.pauseClient(clientId)
-
-                // Client mapping will be cleaned up by handleNodeFailure call below
-            }
+    private fun cleanUpFailedNodes(except: String? = null) {
+        sessionHandler.findFailedNodes().onSuccess { nodes ->
+            nodes.filter { it != except }.forEach { handleDeadNodeCleanup(it) }
         }
+    }
 
-        // Clean up all client-node mappings for the failed node
-        sessionHandler.handleNodeFailure(deadNodeId)
-
-        logger.info("Completed dead node [$deadNodeId] cleanup")
+    private fun handleDeadNodeCleanup(deadNodeId: String) {
+        sessionHandler.cleanUpFailedNode(deadNodeId).onComplete { result ->
+            if (result.succeeded()) logger.info("Completed dead node [$deadNodeId] cleanup")
+            else logger.severe("Error cleaning up sessions of dead node [$deadNodeId]: ${result.cause()?.message}")
+        }
     }
 }
