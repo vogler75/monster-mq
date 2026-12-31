@@ -1,0 +1,17 @@
+Release v1.8.39
+Built from commit: 952ecad8
+Date: 2026-12-31 09:25:35
+
+Changes since v1.8.38:
+---
+952ecad8 fix(cluster): keep messages, routes and last wills when clients move or brokers fail
+5377f98c docs(plans): add plan for a MONSTERDB store type
+4150ff25 fix(queue): write and fetch large PostgreSQL queues in parts
+1207473e fix(subscriptions): keep new subscriptions and lookups safe during removals
+7401b921 fix(archive): pass the YAML QuestDB section to archive groups
+278afc99 Replace deprecated maxSequentialToolsInvocations with maxToolCallingRoundTrips
+7cb7ff80 feat(kafka-server): use MessageSet v1 with arrival timestamp for Fetch v2+
+e83dc10a fix(native): embed the QuestDB client library on Windows
+d4e68f68 fix(opcua): move client certificate initialization off the Vert.x event loop
+b7f4d568 feat(native): build the Core broker with GraalVM Native Image
+5b6d9163 chore(version): prepare next version 1.8.39-dev
