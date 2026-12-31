@@ -32,6 +32,15 @@ class QueueStorePostgres(
 
     private val tableName = "messagequeue"
 
+    companion object {
+        // Payload of the messages locked in one write; the last one can exceed it
+        private const val MAX_FETCH_BYTES = 8L shl 20
+        // Messages of one client in one statement; fewer are written one by one
+        private const val MIN_GROUP = 10
+        private const val MAX_GROUP = 1000
+        private const val WRITE_TOO_LARGE = "54000" // SQLSTATE program_limit_exceeded
+    }
+
 
     override fun getType(): QueueStoreType = QueueStoreType.POSTGRES
 
@@ -200,16 +209,34 @@ class QueueStorePostgres(
     // -------------------------------------------------------------------------
 
     override fun removeMessages(messages: List<Pair<String, String>>) {
-        val sql = "DELETE FROM $tableName WHERE client_id = ? AND message_uuid = ?"
+        // One statement for many messages of a client is much faster than one per message.
+        val (large, small) = messages.distinct().groupBy({ it.first }, { it.second }).entries
+            .partition { it.value.size >= MIN_GROUP }
         try {
             db.connection?.let { connection ->
-                connection.prepareStatement(sql).use { ps ->
-                    messages.forEach { (clientId, messageUuid) ->
-                        ps.setString(1, clientId)
-                        ps.setString(2, messageUuid)
-                        ps.addBatch()
+                if (small.isNotEmpty()) {
+                    val sql = "DELETE FROM $tableName WHERE client_id = ? AND message_uuid = ?"
+                    connection.prepareStatement(sql).use { ps ->
+                        small.forEach { (clientId, messageUuids) ->
+                            messageUuids.forEach { messageUuid ->
+                                ps.setString(1, clientId)
+                                ps.setString(2, messageUuid)
+                                ps.addBatch()
+                            }
+                        }
+                        ps.executeBatch()
                     }
-                    ps.executeBatch()
+                }
+                if (large.isNotEmpty()) {
+                    val sql = "DELETE FROM $tableName WHERE client_id = ? AND message_uuid = ANY (?)"
+                    connection.prepareStatement(sql).use { ps ->
+                        large.forEach { (clientId, messageUuids) ->
+                            ps.setString(1, clientId)
+                            ps.setArray(2, connection.createArrayOf("text", messageUuids.toTypedArray()))
+                            ps.addBatch()
+                        }
+                        ps.executeBatch()
+                    }
                 }
                 connection.commit()
             }
@@ -261,6 +288,30 @@ class QueueStorePostgres(
         }
     }
 
+    /**
+     * Run a write that selects its rows with a last parameter LIMIT until there are none left.
+     * PostgreSQL has no limit for one write, but MonsterDB accepts 16 MiB and 100,000 rows per
+     * commit, and an update counts with the whole row. Commits each part.
+     */
+    private fun writeInParts(connection: Connection, sql: String, clientId: String) {
+        var limit = 20_000
+        while (true) {
+            try {
+                val count = connection.prepareStatement(sql).use { ps ->
+                    ps.setString(1, clientId)
+                    ps.setInt(2, limit)
+                    ps.executeUpdate()
+                }
+                connection.commit()
+                if (count < limit) return
+            } catch (e: SQLException) {
+                if (e.sqlState != WRITE_TOO_LARGE || limit == 1) throw e
+                connection.rollback()
+                limit = (limit + 3) / 4
+            }
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Atomic fetch-and-lock using CTE with FOR UPDATE SKIP LOCKED + VT update
     // -------------------------------------------------------------------------
@@ -291,9 +342,12 @@ class QueueStorePostgres(
                     ps.setString(1, clientId)
                     ps.setInt(2, limit)
                     val rs = ps.executeQuery()
-                    while (rs.next()) {
+                    var bytes = 0L
+                    while (bytes < MAX_FETCH_BYTES && rs.next()) {
                         msgIds.add(rs.getLong("msg_id"))
-                        messages.add(resultSetToBrokerMessage(rs))
+                        val message = resultSetToBrokerMessage(rs)
+                        messages.add(message)
+                        bytes += message.payload.size
                     }
                 }
 
@@ -379,24 +433,59 @@ class QueueStorePostgres(
 
     override fun updateDeliveryStates(states: List<DeliveryState>) {
         if (states.isEmpty()) return
-        val sql = "UPDATE $tableName SET packet_id = ?, stage = ? WHERE client_id = ? AND message_uuid = ?"
         try {
-            db.connection?.let { connection ->
-                connection.prepareStatement(sql).use { ps ->
-                    states.forEach { state ->
-                        ps.setInt(1, state.packetId)
-                        ps.setInt(2, state.stage)
-                        ps.setString(3, state.clientId)
-                        ps.setString(4, state.messageUuid)
-                        ps.addBatch()
-                    }
-                    ps.executeBatch()
-                }
-                connection.commit()
-            }
+            // Only the last state of a message counts.
+            val last = states.associateBy { it.clientId to it.messageUuid }.values.toList()
+            db.connection?.let { connection -> writeDeliveryStates(connection, last) }
         } catch (e: SQLException) {
             try { db.connection?.rollback() } catch (_: SQLException) {}
             logger.warning("Error updating delivery states [${e.message}] [${Utils.getCurrentFunctionName()}]")
+        }
+    }
+
+    /** Halves the states when they are too large for one commit, because an update counts with its payload. */
+    private fun writeDeliveryStates(connection: Connection, states: List<DeliveryState>) {
+        // For a client with many messages, one statement for all is much faster than one per
+        // message, above all on MonsterDB.
+        val (large, small) = states.groupBy { it.clientId to it.stage }.values
+            .flatMap { it.chunked(MAX_GROUP) }
+            .partition { it.size >= MIN_GROUP }
+        val sql = "UPDATE $tableName SET packet_id = ?, stage = ? WHERE client_id = ? AND message_uuid = ?"
+        try {
+            if (small.isNotEmpty()) connection.prepareStatement(sql).use { ps ->
+                small.flatten().forEach { state ->
+                    ps.setInt(1, state.packetId)
+                    ps.setInt(2, state.stage)
+                    ps.setString(3, state.clientId)
+                    ps.setString(4, state.messageUuid)
+                    ps.addBatch()
+                }
+                ps.executeBatch()
+            }
+            large.forEach { updateGroup(connection, it) }
+            connection.commit()
+        } catch (e: SQLException) {
+            if (e.sqlState != WRITE_TOO_LARGE || states.size == 1) throw e
+            connection.rollback()
+            states.chunked((states.size + 1) / 2).forEach { writeDeliveryStates(connection, it) }
+        }
+    }
+
+    /** Writes the states of one client that have the same stage. */
+    private fun updateGroup(connection: Connection, group: List<DeliveryState>) {
+        val packetIds = "WHEN ? THEN ? ".repeat(group.size)
+        val sql = "UPDATE $tableName SET stage = ?, packet_id = CASE message_uuid ${packetIds}END " +
+            "WHERE client_id = ? AND message_uuid = ANY (?)"
+        connection.prepareStatement(sql).use { ps ->
+            var i = 1
+            ps.setInt(i++, group[0].stage)
+            group.forEach { state ->
+                ps.setString(i++, state.messageUuid)
+                ps.setInt(i++, state.packetId)
+            }
+            ps.setString(i++, group[0].clientId)
+            ps.setArray(i, connection.createArrayOf("text", group.map { it.messageUuid }.toTypedArray()))
+            ps.executeUpdate()
         }
     }
 
@@ -405,15 +494,10 @@ class QueueStorePostgres(
     // -------------------------------------------------------------------------
 
     override fun resetInFlightMessages(clientId: String) {
-        val sql = "UPDATE $tableName SET vt = now(), read_ct = 0 WHERE client_id = ? AND vt > now()"
+        val sql = "UPDATE $tableName SET vt = now(), read_ct = 0 WHERE msg_id IN " +
+            "(SELECT msg_id FROM $tableName WHERE client_id = ? AND vt > now() LIMIT ?)"
         try {
-            db.connection?.let { connection ->
-                connection.prepareStatement(sql).use { ps ->
-                    ps.setString(1, clientId)
-                    ps.executeUpdate()
-                }
-                connection.commit()
-            }
+            db.connection?.let { connection -> writeInParts(connection, sql, clientId) }
         } catch (e: SQLException) {
             try { db.connection?.rollback() } catch (_: SQLException) {}
             logger.warning("Error resetting in-flight messages [${e.message}] [${Utils.getCurrentFunctionName()}]")
@@ -458,15 +542,10 @@ class QueueStorePostgres(
     // -------------------------------------------------------------------------
 
     override fun deleteClientMessages(clientId: String) {
-        val sql = "DELETE FROM $tableName WHERE client_id = ?"
+        val sql = "DELETE FROM $tableName WHERE msg_id IN " +
+            "(SELECT msg_id FROM $tableName WHERE client_id = ? LIMIT ?)"
         try {
-            db.connection?.let { connection ->
-                connection.prepareStatement(sql).use { ps ->
-                    ps.setString(1, clientId)
-                    ps.executeUpdate()
-                }
-                connection.commit()
-            }
+            db.connection?.let { connection -> writeInParts(connection, sql, clientId) }
         } catch (e: SQLException) {
             try { db.connection?.rollback() } catch (_: SQLException) {}
             logger.warning("Error deleting client messages [${e.message}] [${Utils.getCurrentFunctionName()}]")
