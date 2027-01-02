@@ -1296,8 +1296,8 @@ MORE INFO:
                                 messageHandler = messageHandler,
                                 messageBus = messageBus
                             )
+                            // The session handler starts it
                             singleton?.peerLinkManager = plManager
-                            plManager.start()
                         }
                     } catch (e: Throwable) {
                         // Throwable, not Exception: an Error here would otherwise be swallowed by the

@@ -743,6 +743,9 @@ open class SessionHandler(
             }
         }
 
+        fun startPeerLink(): Future<Void> = vertx.executeBlocking(Callable<Void> { peerLinkManager?.start(); null }, false)
+            .recover { Future.failedFuture("Unable to start PeerLink: ${it.message}") }
+
         // Only subscribe to message bus if it's Kafka or Zenoh (external source)
         // Internal Vert.x message bus broadcast is no longer used - we use targeted messaging
         fun subscribeToExternalBus(): Future<Void> = if (messageBus.isExternalTransport) {
@@ -756,7 +759,7 @@ open class SessionHandler(
         Future.all(f1, f2).onComplete { loaded ->
             context.runOnContext {
                 // Not earlier: the persistent sessions would miss a message that arrives before they are loaded
-                val ready = if (loaded.succeeded()) subscribeToExternalBus() else Future.failedFuture(loaded.cause())
+                val ready = if (loaded.succeeded()) startPeerLink().compose { subscribeToExternalBus() } else Future.failedFuture(loaded.cause())
                 ready.onComplete {
                     if (it.succeeded()) {
                         logger.fine("Session handler ready [${Utils.getCurrentFunctionName()}]")
