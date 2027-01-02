@@ -69,6 +69,10 @@ Zenoh:
   Connect: []
   RemotePrefix: "monstermq/mqtt"
   LocalPrefix: ""
+  Queries:                    # Limits for Zenoh current-value queries
+    MaxConcurrent: 4
+    MaxQueued: 100
+    MaxResults: 10000
 
 # High-load performance batching
 BulkProcessing:

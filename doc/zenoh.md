@@ -120,6 +120,7 @@ The format of a reply depends only on the query:
 ```json
 {
   "brokerId": "broker-a",
+  "truncated": false,
   "messages": [
     {
       "topic": "factory/line1/temperature",
@@ -156,3 +157,25 @@ Use the access control of the Zenoh network to restrict queries further.
 All Zenoh wildcards are supported, including `**` at any position and `$*` inside a level. Queries broader
 than `RemotePrefix`, such as `**`, return the matching topics of the broker. A query without a match ends
 at once without a reply.
+
+### Query limits
+
+Queries are answered in the background and do not delay live messages. Their load is limited:
+
+```yaml
+Zenoh:
+  Queries:
+    MaxConcurrent: 4
+    MaxQueued: 100
+    MaxResults: 10000
+```
+
+- `MaxConcurrent` queries read the stores at the same time, and `MaxQueued` more can wait. The broker
+  rejects further ones with an error.
+- A JSON document contains at most `MaxResults` topics. If there are more, `truncated` is `true` and the
+  selection is arbitrary. Use narrower queries to get all topics. The limit counts topics, not bytes, so
+  lower it if topics have large payloads.
+
+A rejected or failed query, or one that is open while the broker stops, ends with a Zenoh error reply:
+`{"brokerId": "broker-a", "error": "Too many queries"}`. Problems that a database store only logs are not
+reported; the topics of that store are then missing.

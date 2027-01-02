@@ -160,6 +160,17 @@
             "TtlSeconds": { "type": "integer", "title": "TTL Seconds", "minimum": 1, "default": 300, "description": "Time-to-live for deduplication fingerprints in seconds" }
           },
           "additionalProperties": false
+        },
+        "Queries": {
+          "type": "object",
+          "title": "Current-Value Queries",
+          "description": "Limits for Zenoh queries that read the current values of this broker",
+          "properties": {
+            "MaxConcurrent": { "type": "integer", "title": "Max Concurrent", "minimum": 1, "default": 4, "description": "Maximum number of Zenoh queries that read the message stores at the same time" },
+            "MaxQueued": { "type": "integer", "title": "Max Queued", "minimum": 1, "default": 100, "description": "Maximum number of waiting Zenoh queries; further ones are answered with an error" },
+            "MaxResults": { "type": "integer", "title": "Max Results", "minimum": 1, "default": 10000, "description": "Maximum number of topics in the reply to one Zenoh query; a reply that leaves out topics is marked as truncated" }
+          },
+          "additionalProperties": false
         }
       },
       "allOf": [

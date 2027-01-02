@@ -29,6 +29,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -37,7 +38,9 @@ import java.net.ServerSocket
 import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.logging.Handler
 import java.util.logging.LogRecord
 import java.util.logging.Logger
@@ -54,6 +57,7 @@ class MessageBusZenohTest {
     private class Bridge(val bus: MessageBusZenoh, private val all: List<BrokerMessage>) {
         val received: List<BrokerMessage> get() = all.filterNot { it.topicName.endsWith(PROBE) }
         val topics: List<String> get() = received.map { it.topicName }
+        lateinit var undeploy: () -> Unit
         fun sawProbe() = all.any { it.topicName.endsWith(PROBE) }
     }
 
@@ -93,7 +97,8 @@ class MessageBusZenohTest {
         localPrefix: String = "",
         allow: List<String> = listOf("#"),
         deny: List<String> = emptyList(),
-        stores: List<IMessageStore> = emptyList()
+        stores: List<IMessageStore> = emptyList(),
+        queries: JsonObject = JsonObject()
     ): Bridge {
         val bus = MessageBusZenoh(name, JsonObject()
             .put("Mode", "client")
@@ -101,11 +106,13 @@ class MessageBusZenohTest {
             .put("RemotePrefix", remotePrefix)
             .put("LocalPrefix", localPrefix)
             .put("Allow", JsonArray(allow))
-            .put("Deny", JsonArray(deny))) { stores }
+            .put("Deny", JsonArray(deny))
+            .put("Queries", queries)) { stores }
         val messages = CopyOnWriteArrayList<BrokerMessage>()
         bus.subscribeToMessageBus { messages.add(it) }
-        vertx.deployVerticle(bus).toCompletionStage().toCompletableFuture().get(20, TimeUnit.SECONDS)
+        val deploymentId = vertx.deployVerticle(bus).toCompletionStage().toCompletableFuture().get(20, TimeUnit.SECONDS)
         val bridge = Bridge(bus, messages)
+        bridge.undeploy = { vertx.undeploy(deploymentId).toCompletionStage().toCompletableFuture().get(20, TimeUnit.SECONDS) }
         if (probeKey != null) {
             await("subscription of $name") {
                 put(probeKey, "")
@@ -141,14 +148,30 @@ class MessageBusZenohTest {
 
     private fun messages(sample: Sample): List<JsonObject> = JsonObject(sample.payload.toString()).getJsonArray("messages").map { it as JsonObject }
 
-    /** Collects all replies. A query that is never answered or closed ends with an error after the timeout. */
-    private fun query(key: String): Answer {
+    private fun query(key: String): Answer = startQuery(key)()
+
+    /** Sends a query and returns a function that collects all replies. Without an answer it ends with an error after the timeout. */
+    private fun startQuery(key: String): () -> Answer {
         val start = System.nanoTime()
         val queue = router.get(KeyExpr.tryFrom(key), GetOptions().apply { timeout = Duration.ofSeconds(QUERY_TIMEOUT_S) })
-        val replies = generateSequence {
-            (queue.poll(2 * QUERY_TIMEOUT_S, TimeUnit.SECONDS) ?: throw AssertionError("The query [$key] did not end")).orElse(null)
-        }.toList()
-        return Answer(replies, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start))
+        return {
+            val replies = generateSequence {
+                (queue.poll(2 * QUERY_TIMEOUT_S, TimeUnit.SECONDS) ?: throw AssertionError("The query [$key] did not end")).orElse(null)
+            }.toList()
+            Answer(replies, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start))
+        }
+    }
+
+    /** A store whose lookups wait for [release]. */
+    private class BlockedStore(private val store: IMessageStore) : IMessageStore by store {
+        val lookups = AtomicInteger()
+        private val latch = CountDownLatch(1)
+        fun release() = latch.countDown()
+        override fun findMatchingMessages(topicName: String, callback: (BrokerMessage) -> Boolean) {
+            lookups.incrementAndGet()
+            latch.await(20, TimeUnit.SECONDS)
+            store.findMatchingMessages(topicName, callback)
+        }
     }
 
     private fun store(vararg topics: String) = MessageStoreMemory("Test").apply { addAll(topics.map { message(it) }) }
@@ -320,6 +343,9 @@ class MessageBusZenohTest {
             val answer = query(key)
             assertTrue("[$key] took ${answer.ms} ms", answer.ms < QUERY_TIMEOUT_S * 1_000 / 2)
             assertEquals(key, emptyList<String>(), answer.topics)
+            // A failure must not look like a missing value
+            val errors = if (key.startsWith("broken")) listOf("The query failed") else emptyList()
+            assertEquals(key, errors, answer.errors.map { JsonObject(it).getString("error") })
         }
     }
 
@@ -427,6 +453,90 @@ class MessageBusZenohTest {
         assertEquals("base64", both.getValue("x/binary").getString("payloadEncoding"))
         assertArrayEquals(binary, both.getValue("x/binary").getBinary("payload"))
         assertEquals(1, both.getValue("x/binary").getInteger("qos"))
+    }
+
+    @Test
+    fun `live messages arrive in order while a store is slow`() {
+        val store = BlockedStore(store("x"))
+        val bridge = startBridge("a", "r/$PROBE", stores = listOf(store))
+        val answer = startQuery("r/x")
+        await("the lookup") { store.lookups.get() == 1 }
+
+        val payloads = (1..200).map { it.toString() }
+        payloads.forEach { put("r/live", it) }
+        await("the live messages") { bridge.received.size == payloads.size }
+        assertEquals(payloads, bridge.received.map { String(it.payload) })
+
+        store.release()
+        assertEquals(listOf("x"), answer().topics)
+    }
+
+    @Test
+    fun `queries above the limits are rejected with an error`() {
+        val store = BlockedStore(store("x"))
+        startBridge("a", "r/$PROBE", stores = listOf(store), queries = JsonObject().put("MaxConcurrent", 1).put("MaxQueued", 1))
+
+        val running = startQuery("r/x")
+        await("the lookup") { store.lookups.get() == 1 }
+        val queued = startQuery("r/*")
+        val rejected = query("r/x")
+        assertEquals(listOf("Too many queries"), rejected.errors.map { JsonObject(it).getString("error") })
+        assertTrue("${rejected.ms} ms", rejected.ms < QUERY_TIMEOUT_S * 1_000 / 2)
+        assertEquals(1, store.lookups.get())
+
+        store.release()
+        assertEquals(listOf("x"), running().topics)
+        assertEquals(listOf("x"), queued().topics)
+    }
+
+    @Test
+    fun `the number of results is limited and the reply says so`() {
+        val all = store("a/1", "a/2", "a/3", "b/1", "b/2")
+        // As the SQL stores do, this one goes on after the callback has returned false
+        val persistent = object : IMessageStore by all {
+            override fun findMatchingMessages(topicName: String, callback: (BrokerMessage) -> Boolean) =
+                all.findMatchingMessages(topicName) { callback(it); true }
+        }
+        startBridge("a", "r/$PROBE", stores = listOf(persistent, store("c")), queries = JsonObject().put("MaxResults", 3))
+
+        mapOf("r/**" to true, "r/a/*" to false, "r/b/*" to false).forEach { (key, truncated) ->
+            val document = JsonObject(query(key).samples.single().payload.toString())
+            assertEquals(key, truncated, document.getBoolean("truncated"))
+            assertEquals(key, if (key == "r/b/*") 2 else 3, document.getJsonArray("messages").size())
+        }
+    }
+
+    @Test
+    fun `stopping the bridge ends open queries with an error`() {
+        val store = BlockedStore(store("x"))
+        val bridge = startBridge("a", "r/$PROBE", stores = listOf(store), queries = JsonObject().put("MaxConcurrent", 1))
+        val answers = List(5) { startQuery("r/x") }
+        await("the lookup") { store.lookups.get() == 1 }
+        // Sent after the queries, so the bridge has all of them when this arrives
+        put("r/after", "v")
+        await("the queries") { "after" in bridge.topics }
+
+        bridge.undeploy()
+        answers.forEach { answer ->
+            val result = answer()
+            assertEquals(listOf("The broker is shutting down"), result.errors.map { JsonObject(it).getString("error") })
+            assertTrue("${result.ms} ms", result.ms < QUERY_TIMEOUT_S * 1_000 / 2)
+        }
+
+        // The worker finds its result after the query was answered; using the query again would crash the process
+        store.release()
+        await("the end of the worker") { Thread.getAllStackTraces().keys.none { it.name.startsWith("zenoh-query-") } }
+        System.gc()
+        assertEquals(1, store.lookups.get())
+    }
+
+    @Test
+    fun `query limits must be positive`() {
+        listOf("MaxConcurrent", "MaxQueued", "MaxResults").forEach { name ->
+            val config = JsonObject().put("Queries", JsonObject().put(name, 0))
+            val error = assertThrows(IllegalArgumentException::class.java) { MessageBusZenoh("a", config) }
+            assertTrue(error.message, error.message!!.contains("Zenoh.Queries.$name"))
+        }
     }
 
     private companion object {

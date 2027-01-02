@@ -24,6 +24,11 @@ Zenoh:
   Deduplication:
     CacheSize: 100000
     TtlSeconds: 300
+  # Limits for Zenoh queries that read the current values of this broker
+  Queries:
+    MaxConcurrent: 4
+    MaxQueued: 100
+    MaxResults: 10000
 
 Logging:
   Memory:

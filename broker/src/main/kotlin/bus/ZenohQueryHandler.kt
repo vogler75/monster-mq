@@ -8,12 +8,20 @@ import io.zenoh.bytes.Encoding
 import io.zenoh.bytes.ZBytes
 import io.zenoh.keyexpr.KeyExpr
 import io.zenoh.query.Query
+import io.zenoh.query.ReplyErrOptions
 import io.zenoh.query.ReplyOptions
 import java.util.Base64
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.logging.Logger
 
 /**
- * Answers Zenoh queries with the current values of the message stores.
+ * Answers Zenoh queries with the current values of the message stores. The stores are read on worker threads, because
+ * Zenoh delivers no samples while a callback is running.
  *
  * @param allowFilters the Allow filters limited to [localPrefix]
  * @param isAllowed applies Allow and Deny to a topic
@@ -26,38 +34,120 @@ internal class ZenohQueryHandler(
     private val allowFilters: List<String>,
     private val isAllowed: (String) -> Boolean,
     private val stores: () -> List<IMessageStore>,
+    private val limits: Limits,
     private val logger: Logger
 ) {
-    private val queryWarning = RateLimitedWarning(logger)
+    class Limits(config: JsonObject) {
+        val maxConcurrent: Int = config.getInteger("MaxConcurrent", 4)
+        val maxQueued: Int = config.getInteger("MaxQueued", 100)
+        val maxResults: Int = config.getInteger("MaxResults", 10_000)
 
-    /** Without a reply or a close, the caller waits for its whole timeout. */
-    fun handle(query: Query) = query.use {
-        val key = query.keyExpr.toString()
-        try {
-            val messages = findMessages(key)
-            if (messages.isNotEmpty()) {
-                // The format depends only on the query, so that callers know it in advance
-                if (key.contains('*')) replyDocument(query, key, messages) else replyMessage(query, messages.single())
-            }
-        } catch (error: Exception) {
-            queryWarning.warn { "Failed to answer the Zenoh query [$key]: ${error.message}" }
+        init {
+            require(maxConcurrent > 0) { "Zenoh.Queries.MaxConcurrent must be greater than zero" }
+            require(maxQueued > 0) { "Zenoh.Queries.MaxQueued must be greater than zero" }
+            require(maxResults > 0) { "Zenoh.Queries.MaxResults must be greater than zero" }
         }
     }
 
-    private fun findMessages(queryKey: String): List<BrokerMessage> {
-        val matches = topicMatcher(queryKey)
+    /**
+     * A query that is answered exactly once, by a worker or by [close]. Without an answer the caller waits for its
+     * whole timeout. The lock is needed because a second use of a [Query] would access freed native memory.
+     */
+    private class PendingQuery(private val query: Query) {
+        val key: String = query.keyExpr.toString()
+
+        @Volatile
+        var isOpen = true
+            private set
+
+        @Synchronized
+        fun finish(answer: (Query) -> Unit) {
+            if (!isOpen) return
+            isOpen = false
+            answer(query)
+        }
+    }
+
+    private class Result(val messages: List<BrokerMessage>, val truncated: Boolean)
+
+    private val queryWarning = RateLimitedWarning(logger)
+    private val overloadWarning = RateLimitedWarning(logger)
+    private val pending = ConcurrentHashMap.newKeySet<PendingQuery>()
+    private val threadNumber = AtomicInteger()
+    private val workers = ThreadPoolExecutor(
+        limits.maxConcurrent, limits.maxConcurrent, 30, TimeUnit.SECONDS, ArrayBlockingQueue(limits.maxQueued)
+    ) { task -> Thread(task, "zenoh-query-${threadNumber.incrementAndGet()}").apply { isDaemon = true } }
+        .apply { allowCoreThreadTimeOut(true) }
+
+    /** Does not block. */
+    fun handle(zenohQuery: Query) {
+        val query = PendingQuery(zenohQuery)
+        pending.add(query)
+        try {
+            workers.execute { answer(query) }
+        } catch (_: RejectedExecutionException) {
+            if (workers.isShutdown) fail(query, SHUTDOWN) else {
+                overloadWarning.warn { "Rejected the Zenoh query [${query.key}]: ${limits.maxQueued} queries are already waiting" }
+                fail(query, "Too many queries")
+            }
+        }
+    }
+
+    /** Ends all open queries with an error. A worker that still reads a store drops its result. */
+    fun close() {
+        workers.shutdown()
+        workers.queue.clear()
+        pending.toList().forEach { fail(it, SHUTDOWN) }
+    }
+
+    private fun answer(query: PendingQuery) {
+        try {
+            val result = findMessages(query)
+            when {
+                result.messages.isEmpty() -> query.finish { it.close() }
+                // The format depends only on the query, so that callers know it in advance
+                query.key.contains('*') -> replyDocument(query, result)
+                else -> replyMessage(query, result.messages.single())
+            }
+        } catch (error: Throwable) {
+            // Also for errors such as a lack of memory for the document, so that the caller does not wait
+            queryWarning.warn { "Failed to answer the Zenoh query [${query.key}]: $error" }
+            fail(query, "The query failed")
+        } finally {
+            pending.remove(query)
+        }
+    }
+
+    private fun fail(query: PendingQuery, reason: String) {
+        val message = JsonObject().put("brokerId", brokerId).put("error", reason).encode()
+        try {
+            query.finish { it.replyErr(ZBytes.from(message), ReplyErrOptions().apply { encoding = Encoding.APPLICATION_JSON }) }
+        } catch (error: Exception) {
+            queryWarning.warn { "Failed to send an error for the Zenoh query [${query.key}]: ${error.message}" }
+        } finally {
+            pending.remove(query)
+        }
+    }
+
+    private fun findMessages(query: PendingQuery): Result {
+        val matches = topicMatcher(query.key)
         val found = LinkedHashMap<String, BrokerMessage>()
-        val filters = ZenohTopicMapper.storeFilters(queryKey, localPrefix, remotePrefix)
+        var truncated = false
+        val filters = ZenohTopicMapper.storeFilters(query.key, localPrefix, remotePrefix)
             .flatMap { filter -> allowFilters.mapNotNull { ZenohTopicMapper.intersect(filter, it) } }
             .let(ZenohTopicMapper::minimalFilters)
         for (store in stores()) for (filter in filters) {
+            if (truncated || !query.isOpen) break
             store.findMatchingMessages(filter) { message ->
                 val topic = message.topicName
-                if (topic !in found && !message.isExpired() && isAllowed(topic) && matches(topic)) found[topic] = message
-                true
+                // Some stores go on after false, so the limit is checked for every message
+                if (!truncated && topic !in found && !message.isExpired() && isAllowed(topic) && matches(topic)) {
+                    if (found.size < limits.maxResults) found[topic] = message else truncated = true
+                }
+                !truncated && query.isOpen
             }
         }
-        return found.values.toList()
+        return Result(found.values.toList(), truncated)
     }
 
     private fun topicMatcher(queryKey: String): (String) -> Boolean {
@@ -73,23 +163,25 @@ internal class ZenohQueryHandler(
         }
     }
 
-    private fun replyMessage(query: Query, message: BrokerMessage) {
+    private fun replyMessage(query: PendingQuery, message: BrokerMessage) {
         val options = ReplyOptions().apply {
             encoding = Encoding.APPLICATION_OCTET_STREAM
             attachment = ZBytes.from(ZenohMessageEnvelope.encode(brokerId, message))
         }
-        query.reply(query.keyExpr, ZBytes.from(message.payload), options)
+        query.finish { it.reply(it.keyExpr, ZBytes.from(message.payload), options) }
     }
 
     /** All messages in one document, because zenoh-java accepts only one reply per query. */
-    private fun replyDocument(query: Query, queryKey: String, messages: List<BrokerMessage>) {
-        val replyKey = KeyExpr.tryFrom(ZenohTopicMapper.replyKey(queryKey, brokerId))
+    private fun replyDocument(query: PendingQuery, result: Result) {
+        val replyKey = KeyExpr.tryFrom(ZenohTopicMapper.replyKey(query.key, brokerId))
         // zenoh-java 1.9.0 frees the query twice after a rejected reply, which can crash the process
-        check(replyKey.intersects(KeyExpr.tryFrom(queryKey))) { "The reply key [$replyKey] does not match" }
+        check(replyKey.intersects(KeyExpr.tryFrom(query.key))) { "The reply key [$replyKey] does not match" }
         val document = JsonObject()
             .put("brokerId", brokerId)
-            .put("messages", JsonArray(messages.map(::toJson)))
-        query.reply(replyKey, ZBytes.from(document.encode()), ReplyOptions().apply { encoding = Encoding.APPLICATION_JSON })
+            .put("truncated", result.truncated)
+            .put("messages", JsonArray(result.messages.map(::toJson)))
+        val payload = ZBytes.from(document.encode())
+        query.finish { it.reply(replyKey, payload, ReplyOptions().apply { encoding = Encoding.APPLICATION_JSON }) }
     }
 
     private fun toJson(message: BrokerMessage): JsonObject {
@@ -104,5 +196,9 @@ internal class ZenohQueryHandler(
             .put("clientId", message.clientId)
             .put("messageUuid", message.messageUuid)
             .put("timestamp", message.time.toEpochMilli())
+    }
+
+    private companion object {
+        const val SHUTDOWN = "The broker is shutting down"
     }
 }

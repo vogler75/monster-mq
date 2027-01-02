@@ -43,8 +43,10 @@ class MessageBusZenoh(
     private val dedupConfig = zenohConfig.getJsonObject("Deduplication", JsonObject())
     private val cacheSize = dedupConfig.getInteger("CacheSize", 100_000)
     private val ttlMs = dedupConfig.getLong("TtlSeconds", 300L) * 1_000L
+    private val queryLimits = ZenohQueryHandler.Limits(zenohConfig.getJsonObject("Queries", JsonObject()))
 
     private var session: Session? = null
+    private var queryHandler: ZenohQueryHandler? = null
     private val subscribers = mutableListOf<CallbackSubscriber>()
     private val queryables = mutableListOf<CallbackQueryable>()
     private val publishWarning = RateLimitedWarning(logger)
@@ -89,14 +91,15 @@ class MessageBusZenoh(
                     opened.declareSubscriber(KeyExpr.tryFrom(key), Callback<Sample> { sample -> handleSample(sample, isOwner) })
                 }
                 
-                val queryHandler = ZenohQueryHandler(
-                    brokerId, localPrefix, remotePrefix, allowFilters, ::isAllowed, currentValueStores, logger
+                val handler = ZenohQueryHandler(
+                    brokerId, localPrefix, remotePrefix, allowFilters, ::isAllowed, currentValueStores, queryLimits, logger
                 )
+                queryHandler = handler
                 val queryableKeys = subscriptionKeys.map { KeyExpr.tryFrom(it) }
                 val declaredQueryables = queryableKeys.mapIndexed { index, key ->
                     // Zenoh hands a query to every queryable it overlaps, but the first one answers for all filters
                     opened.declareQueryable(key, Callback<Query> { query ->
-                        if (queryableKeys.indexOfFirst { it.intersects(query.keyExpr) } == index) queryHandler.handle(query)
+                        if (queryableKeys.indexOfFirst { it.intersects(query.keyExpr) } == index) handler.handle(query)
                         else query.close()
                     })
                 }
@@ -105,6 +108,7 @@ class MessageBusZenoh(
                 subscribers.addAll(declaredSubscribers)
                 queryables.addAll(declaredQueryables)
             } catch (error: Exception) {
+                queryHandler?.close()
                 opened.close()
                 throw error
             }
@@ -131,6 +135,8 @@ class MessageBusZenoh(
             subscribers.clear()
             queryables.forEach { it.close() }
             queryables.clear()
+            // Before the session, so that the open queries still get an answer
+            queryHandler?.close()
             session?.close()
             session = null
             null

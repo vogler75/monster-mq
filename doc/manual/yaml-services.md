@@ -30,6 +30,9 @@ The ArchiveGroups and KafkaServer sections document record fields from the confi
 | `Zenoh.Deny` | array | `["$SYS/#"]` | Topic filters blocked from Zenoh publication federation |
 | `Zenoh.Deduplication.CacheSize` | integer ≥ 1 | `100000` | Maximum message fingerprints cached for deduplication |
 | `Zenoh.Deduplication.TtlSeconds` | integer ≥ 1 | `300` | Time-to-live for deduplication fingerprints in seconds |
+| `Zenoh.Queries.MaxConcurrent` | integer ≥ 1 | `4` | Maximum number of Zenoh queries that read the message stores at the same time |
+| `Zenoh.Queries.MaxQueued` | integer ≥ 1 | `100` | Maximum number of waiting Zenoh queries. Further ones are answered with an error |
+| `Zenoh.Queries.MaxResults` | integer ≥ 1 | `10000` | Maximum number of topics in the reply to one Zenoh query. A reply that leaves out topics is marked as truncated |
 
 ## MonsterMQ Core configuration · RestApi
 
