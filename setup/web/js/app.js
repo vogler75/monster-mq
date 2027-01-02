@@ -265,15 +265,13 @@ async function validateDirectory(dirPath) {
         statusHint.textContent = `✓ Existing MonsterMQ installation found at ${data.absPath} (config.yaml loaded)`;
         statusHint.className = 'field-hint success';
         try {
-          const parsed = parseYamlToObject(data.rawConfig);
-          if (parsed && typeof parsed === 'object') {
-            state.config = parsed;
-            state.existingConfigLoaded = true;
-            state.rawExistingConfig = data.rawConfig;
-            updatePresetsForExistingConfig();
-          }
+          state.config = await parseYaml(data.rawConfig);
+          state.existingConfigLoaded = true;
+          state.rawExistingConfig = data.rawConfig;
+          updatePresetsForExistingConfig();
         } catch (e) {
-          console.warn('Could not parse existing config.yaml:', e);
+          statusHint.textContent = `The config.yaml at ${data.absPath} is not valid and will be replaced: ${e.message}`;
+          statusHint.className = 'field-hint error';
         }
       } else {
         statusHint.textContent = `✓ Target folder ready: ${data.absPath}`;
@@ -303,11 +301,11 @@ function updatePresetsForExistingConfig() {
     existingChip.type = 'button';
     existingChip.dataset.preset = 'existing';
     existingChip.textContent = 'Current (Existing)';
-    existingChip.addEventListener('click', () => {
+    existingChip.addEventListener('click', async () => {
       document.querySelectorAll('.preset-chip').forEach(c => c.classList.remove('active'));
       existingChip.classList.add('active');
       if (state.rawExistingConfig) {
-        state.config = parseYamlToObject(state.rawExistingConfig);
+        state.config = await parseYaml(state.rawExistingConfig);
         if (state.viewMode === 'form') {
           renderActiveCategory();
         } else {
@@ -339,13 +337,13 @@ function setupNavigation() {
   const btnPrev = document.getElementById('btn-prev-step');
   const btnExit = document.getElementById('btn-exit');
 
-  btnNext.addEventListener('click', () => {
+  btnNext.addEventListener('click', async () => {
     if (state.currentStep === 1) {
       goToStep(2);
     } else if (state.currentStep === 2) {
       goToStep(3);
     } else if (state.currentStep === 3) {
-      syncConfigFromActiveView();
+      if (!await syncConfigFromActiveView() || state.currentStep !== 3) return;
       goToStep(4);
       startInstallation();
     } else if (state.currentStep === 4) {
@@ -450,19 +448,14 @@ function setupEditorControls() {
   const yamlLayout = document.getElementById('config-yaml-view');
   const yamlTextarea = document.getElementById('raw-yaml-input');
 
-  btnViewForm.addEventListener('click', () => {
-    if (state.viewMode === 'yaml') {
-      try {
-        state.config = parseYamlToObject(yamlTextarea.value);
-        state.viewMode = 'form';
-        btnViewForm.classList.add('active');
-        btnViewYaml.classList.remove('active');
-        formLayout.classList.remove('hidden');
-        yamlLayout.classList.add('hidden');
-        renderActiveCategory();
-      } catch (err) {
-        alert('YAML Syntax Error: ' + err.message);
-      }
+  btnViewForm.addEventListener('click', async () => {
+    if (state.viewMode === 'yaml' && await syncConfigFromActiveView()) {
+      state.viewMode = 'form';
+      btnViewForm.classList.add('active');
+      btnViewYaml.classList.remove('active');
+      formLayout.classList.remove('hidden');
+      yamlLayout.classList.add('hidden');
+      renderActiveCategory();
     }
   });
 
@@ -523,11 +516,17 @@ function applyPreset(presetName) {
   }
 }
 
-function syncConfigFromActiveView() {
+// Returns false if the YAML is not valid
+async function syncConfigFromActiveView() {
   if (state.viewMode === 'yaml') {
-    const yamlStr = document.getElementById('raw-yaml-input').value;
-    state.config = parseYamlToObject(yamlStr);
+    try {
+      state.config = await parseYaml(document.getElementById('raw-yaml-input').value);
+    } catch (err) {
+      alert('YAML Syntax Error: ' + err.message);
+      return false;
+    }
   }
+  return true;
 }
 
 // -------------------------------------------------------------
@@ -857,6 +856,41 @@ function buildFieldControl(propKey, schema, value, onChange) {
     return objContainer;
   }
 
+  // Lists, and objects whose content is not part of the schema
+  if (type === 'array' || type === 'object') {
+    const wrapper = document.createElement('div');
+    const textarea = document.createElement('textarea');
+    textarea.className = 'text-input';
+    textarea.spellcheck = false;
+    const current = value !== undefined ? value : schema.default;
+    textarea.value = current !== undefined ? JSON.stringify(current, null, 2) : '';
+    textarea.rows = Math.min(textarea.value.split('\n').length + 1, 15);
+
+    const hint = document.createElement('div');
+    const showHint = (isValid) => {
+      hint.className = isValid ? 'field-hint' : 'field-hint error';
+      hint.textContent = (type === 'array' ? 'JSON list, e.g. ["a", "b"]' : 'JSON object, e.g. {"a": {"b": true}}')
+        + (isValid ? '' : ' - not valid yet, the last valid value is used');
+    };
+    showHint(true);
+
+    textarea.addEventListener('input', () => {
+      let edited;
+      try {
+        edited = textarea.value.trim() ? JSON.parse(textarea.value) : undefined;
+      } catch (err) {
+        return showHint(false);
+      }
+      const isValid = edited === undefined || (edited !== null && typeof edited === 'object' && Array.isArray(edited) === (type === 'array'));
+      showHint(isValid);
+      if (isValid) onChange(edited);
+    });
+
+    wrapper.appendChild(textarea);
+    wrapper.appendChild(hint);
+    return wrapper;
+  }
+
   // Generic String Text Input
   const input = document.createElement('input');
   input.type = 'text';
@@ -1143,103 +1177,47 @@ function dumpObjectToYaml(obj, indent = 0) {
   let yaml = '';
   const spaces = '  '.repeat(indent);
 
-  for (const key of Object.keys(obj)) {
-    const val = obj[key];
+  for (const name of Object.keys(obj)) {
+    const key = dumpString(name);
+    const val = obj[name];
     if (val === undefined) continue;
 
-    if (val === null) {
-      yaml += `${spaces}${key}: null\n`;
-    } else if (typeof val === 'boolean') {
+    if (typeof val === 'string') {
+      yaml += `${spaces}${key}: ${dumpString(val)}\n`;
+    } else if (val === null || typeof val !== 'object') {
       yaml += `${spaces}${key}: ${val}\n`;
-    } else if (typeof val === 'number') {
-      yaml += `${spaces}${key}: ${val}\n`;
-    } else if (typeof val === 'string') {
-      if (val.includes('\n') || val.includes(':') || val.includes('#')) {
-        yaml += `${spaces}${key}: "${val.replace(/"/g, '\\"')}"\n`;
-      } else {
-        yaml += `${spaces}${key}: ${val}\n`;
-      }
     } else if (Array.isArray(val)) {
-      if (val.length === 0) {
-        yaml += `${spaces}${key}: []\n`;
-      } else if (val.every(item => typeof item === 'string' || typeof item === 'number')) {
-        yaml += `${spaces}${key}: [${val.map(v => typeof v === 'string' ? `"${v}"` : v).join(', ')}]\n`;
+      if (val.every(item => item === null || typeof item !== 'object')) {
+        yaml += `${spaces}${key}: [${val.map(item => JSON.stringify(item)).join(', ')}]\n`;
       } else {
         yaml += `${spaces}${key}:\n`;
         for (const item of val) {
-          if (typeof item === 'object') {
-            const nested = dumpObjectToYaml(item, indent + 2);
-            const firstLine = nested.split('\n')[0];
-            const rest = nested.split('\n').slice(1).join('\n');
-            yaml += `${spaces}  - ${firstLine.trim()}\n${rest}`;
-          } else {
-            yaml += `${spaces}  - ${item}\n`;
-          }
+          const nested = isPlainObject(item) ? dumpObjectToYaml(item, indent + 2).trimStart() : '';
+          yaml += `${spaces}  - ${nested || JSON.stringify(item) + '\n'}`;
         }
       }
-    } else if (typeof val === 'object') {
+    } else {
       const inner = dumpObjectToYaml(val, indent + 1);
-      if (inner.trim()) {
-        yaml += `${spaces}${key}:\n${inner}`;
-      } else {
-        yaml += `${spaces}${key}: {}\n`;
-      }
+      yaml += inner ? `${spaces}${key}:\n${inner}` : `${spaces}${key}: {}\n`;
     }
   }
   return yaml;
 }
 
-function parseYamlToObject(yamlStr) {
-  // Simple YAML line-based parser suitable for standard broker configs
-  const lines = yamlStr.split('\n');
-  const root = {};
-  const stack = [{ obj: root, indent: -1 }];
-
-  for (let rawLine of lines) {
-    const commentIdx = rawLine.indexOf('#');
-    let line = commentIdx >= 0 ? rawLine.substring(0, commentIdx) : rawLine;
-    if (!line.trim()) continue;
-
-    const indent = line.search(/\S/);
-    line = line.trim();
-
-    while (stack.length > 1 && stack[stack.length - 1].indent >= indent) {
-      stack.pop();
-    }
-
-    const currentContext = stack[stack.length - 1].obj;
-
-    const colonIdx = line.indexOf(':');
-    if (colonIdx === -1) continue;
-
-    const key = line.substring(0, colonIdx).trim();
-    let valStr = line.substring(colonIdx + 1).trim();
-
-    if (valStr === '') {
-      const newObj = {};
-      currentContext[key] = newObj;
-      stack.push({ obj: newObj, indent: indent });
-    } else {
-      currentContext[key] = parsePrimitive(valStr);
-    }
-  }
-  return root;
+function isPlainObject(val) {
+  return val !== null && typeof val === 'object' && !Array.isArray(val);
 }
 
-function parsePrimitive(valStr) {
-  if (valStr === 'true') return true;
-  if (valStr === 'false') return false;
-  if (valStr === 'null') return null;
-  if (!isNaN(valStr) && valStr !== '') return Number(valStr);
-  if (valStr.startsWith('[') && valStr.endsWith(']')) {
-    const inside = valStr.substring(1, valStr.length - 1).trim();
-    if (!inside) return [];
-    return inside.split(',').map(s => parsePrimitive(s.trim()));
-  }
-  if ((valStr.startsWith('"') && valStr.endsWith('"')) || (valStr.startsWith("'") && valStr.endsWith("'"))) {
-    return valStr.substring(1, valStr.length - 1);
-  }
-  return valStr;
+// Quotes each text that YAML could read as something else. A JSON string is also a valid YAML string.
+function dumpString(str) {
+  const isPlain = /^[A-Za-z_/]([\w/. -]*[\w/.-])?$/.test(str) && !/^(true|false|null|yes|no|on|off|y|n)$/i.test(str);
+  return isPlain ? str : JSON.stringify(str);
+}
+
+async function parseYaml(text) {
+  const res = await fetch('/api/parse-yaml', { method: 'POST', body: text });
+  if (!res.ok) throw new Error((await res.text()).trim());
+  return res.json();
 }
 
 function escapeHtml(str) {

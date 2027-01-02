@@ -42,6 +42,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/releases", s.handleReleases)
 	mux.HandleFunc("/api/schema", s.handleSchema)
 	mux.HandleFunc("/api/validate-dir", s.handleValidateDir)
+	mux.HandleFunc("/api/parse-yaml", s.handleParseYAML)
 	mux.HandleFunc("/api/install", s.handleInstall)
 	mux.HandleFunc("/api/start-broker", s.handleStartBroker)
 	mux.HandleFunc("/api/stop-broker", s.handleStopBroker)

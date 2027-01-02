@@ -364,6 +364,11 @@ select, .text-input {
   transition: border-color 0.15s ease;
 }
 
+textarea.text-input {
+  font-family: var(--font-mono);
+  resize: vertical;
+}
+
 select:focus, .text-input:focus {
   border-color: var(--border-focus);
 }
