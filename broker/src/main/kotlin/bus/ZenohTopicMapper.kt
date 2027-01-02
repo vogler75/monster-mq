@@ -18,6 +18,7 @@ object ZenohTopicMapper {
     // - zenoh-java rejects code points above U+FFFF in key expressions
     // - % only needs escaping where the receiver would take it for an escape
     private val toEscape = Regex("""[*$?]|^@|^%(?=40|00$)|%(?=24|25|2A|3F|F[0-4])|[\x{10000}-\x{10FFFF}]""")
+    private val notPlain = Regex("""[^A-Za-z0-9._-]+""")
     private val escaped = Regex("""^%40|%(?:24|25|2A|3F)|%F[0-4](?:%[89AB][0-9A-F]){3}""")
 
     /** Maps a concrete MQTT topic to its Zenoh key, or null if it is outside [localPrefix] or not a valid topic. */
@@ -72,6 +73,16 @@ object ZenohTopicMapper {
         if (levels.any { it.contains('+') || it.contains('#') }) return null
         val filter = levels.map { if (it.contains('*')) "+" else decodeLevel(it) } + if (end < 0) emptyList() else listOf("#")
         return ((if (localPrefix.isEmpty()) emptyList() else listOf(localPrefix)) + filter).joinToString("/").ifEmpty { null }
+    }
+
+    /**
+     * Key for the reply of a broker to a query with wildcards: each wildcard is replaced with the broker id. The key
+     * matches the query, as Zenoh requires, and differs between brokers, so Zenoh does not drop a reply as a duplicate.
+     */
+    fun replyKey(queryKey: String, brokerId: String): String {
+        val id = notPlain.replace(brokerId, ::percentEncode)
+        // $* stands for a part of a level, so it must be replaced before *
+        return queryKey.replace("$*", id).replace("**", id).replace("*", id)
     }
 
     /** The MQTT filter for the topics that match both filters, or null if there are none. Ignores the rule for `$`. */
@@ -163,9 +174,10 @@ object ZenohTopicMapper {
 
     /** Reversible encoding of one topic level. Ordinary levels stay unchanged. */
     internal fun encodeLevel(level: String): String =
-        if (level.isEmpty()) EMPTY_LEVEL else toEscape.replace(level) { match ->
-            match.value.toByteArray(Charsets.UTF_8).joinToString("") { "%%%02X".format(it) }
-        }
+        if (level.isEmpty()) EMPTY_LEVEL else toEscape.replace(level, ::percentEncode)
+
+    private fun percentEncode(match: MatchResult): String =
+        match.value.toByteArray(Charsets.UTF_8).joinToString("") { "%%%02X".format(it) }
 
     /** Reverses [encodeLevel]. Anything that is not one of its escapes is ordinary text of a native key. */
     internal fun decodeLevel(level: String): String =

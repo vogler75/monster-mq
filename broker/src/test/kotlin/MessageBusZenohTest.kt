@@ -1,6 +1,7 @@
 package at.rocworks
 
 import at.rocworks.bus.MessageBusZenoh
+import at.rocworks.bus.ZenohMessageEnvelope
 import at.rocworks.data.BrokerMessage
 import at.rocworks.handlers.ArchiveGroup
 import at.rocworks.handlers.MessageHandler
@@ -128,15 +129,17 @@ class MessageBusZenohTest {
         }
     }
 
-    private class Answer(val replies: List<Reply>, val ms: Long) {
+    private inner class Answer(val replies: List<Reply>, val ms: Long) {
         val samples = replies.filterIsInstance<Reply.Success>().map { it.sample }
         val errors = replies.filterIsInstance<Reply.Error>().map { it.error.toString() }
         /** The topics of JSON replies, or the keys of raw replies below the prefix r. */
         val topics = samples.flatMap { sample ->
-            if (sample.encoding == Encoding.APPLICATION_JSON) JsonArray(sample.payload.toString()).map { (it as JsonObject).getString("topic") }
+            if (sample.encoding == Encoding.APPLICATION_JSON) messages(sample).map { it.getString("topic") }
             else listOf(sample.keyExpr.toString().removePrefix("r/"))
         }.sorted()
     }
+
+    private fun messages(sample: Sample): List<JsonObject> = JsonObject(sample.payload.toString()).getJsonArray("messages").map { it as JsonObject }
 
     /** Collects all replies. A query that is never answered or closed ends with an error after the timeout. */
     private fun query(key: String): Answer {
@@ -374,6 +377,56 @@ class MessageBusZenohTest {
         assertEquals("new", query("r/z").samples.single().payload.toString())
         assertEquals(emptyList<String>(), query("r/y").topics)
         assertEquals(listOf("x", "z"), query("r/*").topics)
+    }
+
+    @Test
+    fun `a wildcard query returns the data of every broker`() {
+        // Names with characters that are not allowed in a key, or that wildcards do not match
+        val names = listOf("a", "@b/*$?#\u00e4")
+        names.forEachIndexed { index, name ->
+            startBridge(name, "r/$PROBE", stores = listOf(store("a/b$index/temp", "a", "temp", "foo$index/x", "only/$index")))
+        }
+
+        mapOf(
+            "r/a/*/temp" to listOf("a/b0/temp", "a/b1/temp"),
+            "r/a/**" to listOf("a", "a", "a/b0/temp", "a/b1/temp"),
+            "**/temp" to listOf("a/b0/temp", "a/b1/temp", "temp", "temp"),
+            "r/foo$*/x" to listOf("foo0/x", "foo1/x"),
+            "r/$*o$*/*" to listOf("foo0/x", "foo1/x", "only/0", "only/1"),
+            "**" to listOf("a", "a", "a/b0/temp", "a/b1/temp", "foo0/x", "foo1/x", "only/0", "only/1", "temp", "temp")
+        ).forEach { (key, topics) ->
+            val answer = query(key)
+            assertEquals(key, topics, answer.topics)
+            assertEquals(key, names.toSet(), answer.samples.map { JsonObject(it.payload.toString()).getString("brokerId") }.toSet())
+            assertEquals(emptyList<String>(), answer.errors)
+        }
+        // A broker without data stays silent
+        assertEquals("a", JsonObject(query("r/only/0$*").samples.single().payload.toString()).getString("brokerId"))
+    }
+
+    @Test
+    fun `the reply format depends only on the query`() {
+        val binary = byteArrayOf(0, -1, 7)
+        val messages = listOf(message("x/text", "gr\u00fcn"), BrokerMessage(
+            topicName = "x/binary", payload = binary, qosLevel = 1, isRetain = true, clientId = "test"
+        ))
+        startBridge("a", "r/$PROBE", stores = listOf(MessageStoreMemory("Test").apply { addAll(messages) }))
+
+        val raw = query("r/x/binary").samples.single()
+        assertEquals("r/x/binary", raw.keyExpr.toString())
+        assertArrayEquals(binary, raw.payload.toBytes())
+        val decoded = ZenohMessageEnvelope.decode("x/binary", raw.payload.toBytes(), raw.attachment!!.toBytes())
+        assertEquals("a", decoded.origin)
+        assertEquals(messages[1].messageUuid, decoded.message.messageUuid)
+
+        // One match gives the same format as several
+        val one = messages(query("r/x/t$*").samples.single()).single()
+        assertEquals(listOf("x/text", "r/x/text", "gr\u00fcn", "text"), listOf("topic", "key", "payload", "payloadEncoding").map { one.getString(it) })
+        val both = messages(query("r/x/*").samples.single()).associateBy { it.getString("topic") }
+        assertEquals(setOf("x/text", "x/binary"), both.keys)
+        assertEquals("base64", both.getValue("x/binary").getString("payloadEncoding"))
+        assertArrayEquals(binary, both.getValue("x/binary").getBinary("payload"))
+        assertEquals(1, both.getValue("x/binary").getInteger("qos"))
     }
 
     private companion object {

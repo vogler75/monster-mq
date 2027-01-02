@@ -160,6 +160,24 @@ class ZenohTopicMapperTest {
     }
 
     @Test
+    fun `reply keys are legal, match the query and differ between brokers`() {
+        assertEquals("r/a/broker-1/temp", ZenohTopicMapper.replyKey("r/a/*/temp", "broker-1"))
+        assertEquals("foonode.x/node.x", ZenohTopicMapper.replyKey("foo$*/**", "node.x"))
+
+        val random = Random(3)
+        val chunks = listOf("a", "b", "*", "**", "a$*", "$*b", "$*a$*", "%00")
+        val ids = listOf("a", "b", "aa", "a b", "a/b", "@a", "%40a", "*", "**", "$*", "#", "?", "\u00e4", "\uD83D\uDE00")
+        repeat(3_000) {
+            val query = KeyExpr.autocanonize((0..random.nextInt(4)).joinToString("/") { chunks.random(random) })
+            if (query.toString().contains('*')) {
+                val keys = ids.map { ZenohTopicMapper.replyKey(query.toString(), it) }
+                assertEquals(query.toString(), ids.size, keys.toSet().size)
+                keys.forEach { assertTrue("$query $it", !it.contains('*') && query.intersects(KeyExpr.tryFrom(it))) }
+            }
+        }
+    }
+
+    @Test
     fun `mqtt filters are intersected`() {
         listOf(
             Triple("#", "a/+", "a/+"), Triple("a/#", "a", "a"), Triple("a/#", "+/b/#", "a/b/#"), Triple("+/b", "a/+", "a/b"),

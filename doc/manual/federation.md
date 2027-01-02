@@ -53,7 +53,7 @@ Set `HAZELCAST_MEMBERS` to comma-separated TCP discovery addresses, for example 
 
 `Kafka.Servers` and `Kafka.Bus.Enabled` configure a Kafka message bus with `Kafka.Bus.Topic`. Distinguish this from a Kafka client device and a Kafka protocol listener. Core rejects PeerLink combined with `-cluster` or the Kafka bus. The Kafka bus and Zenoh are mutually exclusive.
 
-Zenoh forwards live publications using prefix mapping and deduplication. Deny filters take precedence. Configure router security independently. A current-value query prefers retained values over archive last values. Plan for missing samples after a network outage.
+Zenoh forwards live publications using prefix mapping and deduplication. Deny filters take precedence. Configure router security independently. A current-value query prefers retained values over archive last values and returns only topics that pass the filters. With wildcards, every broker answers with one JSON document. Plan for missing samples after a network outage.
 
 ```yaml
 Zenoh:

@@ -110,10 +110,40 @@ last-value stores, returning at most one value per MQTT topic. Retained values
 win when a topic exists in more than one store. This is a current-value lookup,
 not an archive-history query or automatic reconnect synchronization.
 
-A single match returns raw payload bytes with the MonsterMQ metadata attachment.
-Multiple matches return a JSON array containing `topic`, `payload`, `qos`,
-`clientId`, `messageUuid`, and `timestamp` (epoch milliseconds). In that array,
-non-UTF-8 payloads become Base64 strings without a separate encoding flag.
+The format of a reply depends only on the query:
+
+- A query without wildcards returns the raw payload under the queried key, with the MonsterMQ metadata
+  attachment.
+- A query with wildcards (`*`, `**`, `$*`) returns one JSON document for each broker that has matching
+  topics, also for a single match.
+
+```json
+{
+  "brokerId": "broker-a",
+  "messages": [
+    {
+      "topic": "factory/line1/temperature",
+      "key": "monstermq/mqtt/factory/line1/temperature",
+      "payload": "21.5",
+      "payloadEncoding": "text",
+      "qos": 1,
+      "clientId": "sensor-1",
+      "messageUuid": "01941f29-7c00-7000-8000-000000000000",
+      "timestamp": 1735689600000
+    }
+  ]
+}
+```
+
+`topic` is the local MQTT topic of the answering broker and `key` is its Zenoh key. `payloadEncoding` is
+`text` for UTF-8 payloads and `base64` for all others. `timestamp` is in epoch milliseconds.
+
+The reply key of a JSON document is the query with each wildcard replaced by the `NodeName`, in which
+characters other than letters, digits, `.`, `_` and `-` are percent-encoded: `broker-a` answers
+`monstermq/mqtt/*/temp` under `monstermq/mqtt/broker-a/temp`. It is not the key of a topic. Because the
+keys differ between brokers, callers receive the documents of all brokers with the default consolidation.
+If several brokers have a value for a query without wildcards, the default consolidation returns one of
+them; use the consolidation mode `NONE` to receive all.
 
 `LocalPrefix` selects/removes an MQTT-side prefix; `RemotePrefix` replaces it on
 the Zenoh side. Both default to empty strings. The explicit prefix in the example
