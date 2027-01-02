@@ -78,8 +78,9 @@ open class SessionHandler(
     private var lastMetricsResetTime = System.currentTimeMillis()
     private val messageBusLastResetTime = AtomicLong(System.currentTimeMillis())
 
-    private val subAddQueue: BlockingQueue<MqttSubscription> = createSubscriptionQueue()
-    private val subDelQueue: BlockingQueue<MqttSubscription> = createSubscriptionQueue()
+    // One queue for both, otherwise the store could write a removal and a new subscription in the wrong order
+    private data class SubscriptionChange(val subscription: MqttSubscription, val isAdded: Boolean)
+    private val subscriptionQueue = WriteQueue<SubscriptionChange>("SubscriptionQueue", Monster.getSubscriptionQueueSize())
 
     // Messages to write to the queue store. seq orders them against session deletion (delClient),
     // see sessionDeletedSeq.
@@ -87,14 +88,14 @@ open class SessionHandler(
         // The queue has a row with the payload for each client
         fun size() = clientIds.size * rowSize(message)
     }
-    private val msgAddQueue: BlockingQueue<QueuedMessage> = createMessageQueue()
+    private val msgAddQueue = WriteQueue("MsgAddQueue", Monster.getMessageQueueSize(), QueuedMessage::size)
     private val queueSeq = AtomicLong(0)
     // clientId -> (queueSeq at the time its session was deleted, wall clock time). The batch writer
     // drops messages enqueued for a session before it was deleted (e.g. by Clean Start), otherwise
     // they would land in the queue after the delete and be delivered to the new session
     // (3.1.1 [MQTT-3.1.2-6], 5.0 [MQTT-3.1.2-4]). Entries are pruned after a minute.
     private val sessionDeletedSeq = ConcurrentHashMap<String, Pair<Long, Long>>()
-    private val msgDelQueue: BlockingQueue<Pair<String, String>> = createMessageQueue()
+    private val msgDelQueue = WriteQueue<Pair<String, String>>("MsgDelQueue", Monster.getMessageQueueSize())
 
     // Entries added to and written from msgDelQueue, and who waits for how many of them
     private val removalsAdded = AtomicLong()
@@ -206,29 +207,7 @@ open class SessionHandler(
         // For addresses of this node: such a request can get lost in the cluster while a failed node is removed
         private val LOCAL_ONLY = DeliveryOptions().setLocalOnly(true)
 
-        // Limit of one write to the queue. A database can reject a larger one (MonsterDB accepts
-        // 16 MiB and 100,000 rows per commit), and the same batch would then fail forever.
-        private const val MAX_BATCH_BYTES = 8L shl 20
-
         private fun rowSize(message: BrokerMessage) = message.payload.size + 256L
-
-        private fun <T> createSubscriptionQueue(): BlockingQueue<T> {
-            val size = Monster.getSubscriptionQueueSize()
-            return if (size == 0) {
-                LinkedBlockingQueue()
-            } else {
-                ArrayBlockingQueue(size)
-            }
-        }
-
-        private fun <T> createMessageQueue(): BlockingQueue<T> {
-            val size = Monster.getMessageQueueSize()
-            return if (size == 0) {
-                LinkedBlockingQueue()
-            } else {
-                ArrayBlockingQueue(size)
-            }
-        }
     }
 
     enum class ClientStatus {
@@ -540,17 +519,24 @@ open class SessionHandler(
         }
 
         val databaseBatchSize = Monster.getDatabaseBatchSize()
-        queueWorkerThread("SubAddQueue", subAddQueue, databaseBatchSize, execute = sessionStore::addSubscriptions)
-        queueWorkerThread("SubDelQueue", subDelQueue, databaseBatchSize, execute = sessionStore::delSubscriptions)
+        subscriptionQueue.start(context, databaseBatchSize) { changes ->
+            // Only the last change of a subscription counts, so the order of the two writes does not matter
+            val (added, removed) = changes.associateBy { Pair(it.subscription.clientId, it.subscription.topicName) }.values
+                .partition { it.isAdded }
+            Future.all(
+                if (added.isEmpty()) Future.succeededFuture() else sessionStore.addSubscriptions(added.map { it.subscription }),
+                if (removed.isEmpty()) Future.succeededFuture() else sessionStore.delSubscriptions(removed.map { it.subscription })
+            ).mapEmpty()
+        }
 
-        queueWorkerThread("MsgAddQueue", msgAddQueue, databaseBatchSize, QueuedMessage::size) { queued ->
+        msgAddQueue.start(context, databaseBatchSize) { queued ->
             fun isDeleted(clientId: String, item: QueuedMessage) = (sessionDeletedSeq[clientId]?.first ?: 0L) >= item.seq
             val block = queued.mapNotNull { item ->
                 val clientIds = if (sessionDeletedSeq.isEmpty()) item.clientIds
                     else item.clientIds.filterNot { isDeleted(it, item) }
                 if (clientIds.isEmpty()) null else Pair(item.message, clientIds)
             }
-            if (block.isEmpty()) return@queueWorkerThread Future.succeededFuture<Void>()
+            if (block.isEmpty()) return@start Future.succeededFuture<Void>()
             val future = queueStore.enqueueMessages(block)
             if (isQueueShared) future.onSuccess {
                 // Another node may have deleted a session during the write
@@ -568,7 +554,7 @@ open class SessionHandler(
             }
             future
         }
-        queueWorkerThread("MsgDelQueue", msgDelQueue, databaseBatchSize) { block ->
+        msgDelQueue.start(context, databaseBatchSize) { block ->
             queueStore.removeMessages(block).onSuccess {
                 removalsWritten.addAndGet(block.size.toLong())
                 completeRemovalWaiters()
@@ -770,61 +756,6 @@ open class SessionHandler(
                 }
             }
         }
-    }
-
-
-    private fun <T> queueWorkerThread(
-        name: String,
-        queue: BlockingQueue<T>,
-        blockSize: Int,
-        itemSize: (T)->Long = { 0 },
-        execute: (block: List<T>)->Future<Void>
-    ) /*= thread(start = true)*/ {
-        logger.fine { "Start [$name] loop" }
-        val block = arrayListOf<T>()
-        var lastCheckTime = System.currentTimeMillis()
-
-        fun loop() {
-            vertx.executeBlocking(Callable {
-                queue.poll(100, TimeUnit.MILLISECONDS)?.let { item ->
-                    block.add(item)
-                    var bytes = itemSize(item)
-                    while (block.size < blockSize && bytes < MAX_BATCH_BYTES) {
-                        val next = queue.poll() ?: break
-                        block.add(next)
-                        bytes += itemSize(next)
-                    }
-                }
-            }).onComplete {
-                if (block.isNotEmpty()) {
-                    val blockCopy = ArrayList(block)
-                    block.clear()
-                    fun tryExecute(attempt: Int = 1) {
-                        execute(blockCopy).onComplete { ar ->
-                            if (ar.succeeded()) {
-                                vertx.runOnContext { loop() }
-                            } else {
-                                logger.severe("Worker [$name] failed to persist batch of ${blockCopy.size} items (attempt $attempt): ${ar.cause()?.message}")
-                                val backoff = (100L * attempt).coerceAtMost(2000L)
-                                vertx.setTimer(backoff) {
-                                    tryExecute(attempt + 1)
-                                }
-                            }
-                        }
-                    }
-                    tryExecute()
-                } else {
-                    vertx.runOnContext { loop() }
-                }
-
-                val currentTime = System.currentTimeMillis()
-                if (currentTime - lastCheckTime >= 1000 && queue.size > 1000) { // TODO: configurable
-                    logger.warning("Queue [$name] size [${queue.size}] [${Utils.getCurrentFunctionName()}]")
-                    lastCheckTime = currentTime
-                }
-            }
-        }
-        loop()
     }
 
     fun getClientStatus(clientId: String): ClientStatus = clientStatus[clientId] ?: ClientStatus.UNKNOWN
@@ -1514,12 +1445,12 @@ open class SessionHandler(
         if (targets.isEmpty()) return
         if (enqueueMessages) {
             try {
-                val rows = (MAX_BATCH_BYTES / rowSize(message)).toInt().coerceAtLeast(1)
+                val rows = (WriteQueue.MAX_BATCH_BYTES / rowSize(message)).toInt().coerceAtLeast(1)
                 targets.chunked(rows).forEach {
                     msgAddQueue.add(QueuedMessage(message, it, queueSeq.incrementAndGet()))
                 }
             } catch (e: IllegalStateException) {
-                logger.severe("CRITICAL: Message queue overflow! Queue is full (${msgAddQueue.size}/${queueCapacityLabel(msgAddQueue)}). Message [${message.topicName}] to ${targets.size} clients will be LOST. Increase 'Queues.MessageQueueSize' in config.yaml or set it to 0 for an unbounded queue")
+                logger.severe("CRITICAL: Message queue overflow! Queue is full (${msgAddQueue.size}/${msgAddQueue.capacityLabel}). Message [${message.topicName}] to ${targets.size} clients will be LOST. Increase 'Queues.MessageQueueSize' in config.yaml or set it to 0 for an unbounded queue")
             }
         }
     }
@@ -1531,13 +1462,8 @@ open class SessionHandler(
             msgDelQueue.add(Pair(clientId, messageUuid))
             removalsAdded.incrementAndGet()
         } catch (e: IllegalStateException) {
-            logger.severe("CRITICAL: Message delete queue overflow! Queue is full (${msgDelQueue.size}/${queueCapacityLabel(msgDelQueue)}). Message removal for client [${clientId}] msg [${messageUuid}] will be LOST. Increase 'Queues.MessageQueueSize' in config.yaml or set it to 0 for an unbounded queue")
+            logger.severe("CRITICAL: Message delete queue overflow! Queue is full (${msgDelQueue.size}/${msgDelQueue.capacityLabel}). Message removal for client [${clientId}] msg [${messageUuid}] will be LOST. Increase 'Queues.MessageQueueSize' in config.yaml or set it to 0 for an unbounded queue")
         }
-    }
-
-    private fun queueCapacityLabel(queue: BlockingQueue<*>): String {
-        val remainingCapacity = queue.remainingCapacity()
-        return if (remainingCapacity == Int.MAX_VALUE) "unbounded" else (queue.size + remainingCapacity).toString()
     }
 
     // Status-based message tracking methods
@@ -1571,9 +1497,9 @@ open class SessionHandler(
         applySubscriptionAdded(subscription)
         publishSubscriptionEvent(subscriptionAddAddress, subscription)
         try {
-            subAddQueue.add(subscription)
+            subscriptionQueue.add(SubscriptionChange(subscription, true))
         } catch (e: IllegalStateException) {
-            logger.severe("CRITICAL: Subscription queue overflow! Queue is full (${subAddQueue.size}/${queueCapacityLabel(subAddQueue)}). Client [${subscription.clientId}] subscription to [${subscription.topicName}] will be LOST. Increase 'Queues.SubscriptionQueueSize' in config.yaml or set it to 0 for an unbounded queue")
+            logger.severe("CRITICAL: Subscription queue overflow! Queue is full (${subscriptionQueue.size}/${subscriptionQueue.capacityLabel}). Client [${subscription.clientId}] subscription to [${subscription.topicName}] will be LOST. Increase 'Queues.SubscriptionQueueSize' in config.yaml or set it to 0 for an unbounded queue")
         }
     }
 
@@ -1581,9 +1507,9 @@ open class SessionHandler(
         applySubscriptionDeleted(subscription)
         publishSubscriptionEvent(subscriptionDelAddress, subscription)
         try {
-            subDelQueue.add(subscription)
+            subscriptionQueue.add(SubscriptionChange(subscription, false))
         } catch (e: IllegalStateException) {
-            logger.severe("CRITICAL: Subscription delete queue overflow! Queue is full (${subDelQueue.size}/${queueCapacityLabel(subDelQueue)}). Client [${subscription.clientId}] unsubscription from [${subscription.topicName}] will be LOST. Increase 'Queues.SubscriptionQueueSize' in config.yaml or set it to 0 for an unbounded queue")
+            logger.severe("CRITICAL: Subscription queue overflow! Queue is full (${subscriptionQueue.size}/${subscriptionQueue.capacityLabel}). Client [${subscription.clientId}] unsubscription from [${subscription.topicName}] will be LOST. Increase 'Queues.SubscriptionQueueSize' in config.yaml or set it to 0 for an unbounded queue")
         }
     }
 
@@ -2417,7 +2343,7 @@ open class SessionHandler(
 
         // For persistent session clients: queue-first ONLY if effective QoS > 0
         // Effective QoS = min(subscriptionQoS, messageQoS)
-        // Triggers are sent after DB write completes (in queueWorkerThread)
+        // Triggers are sent after DB write completes (see msgAddQueue)
         if (persistentClients.isNotEmpty()) {
             // Group persistent clients by their subscription QoS to determine effective QoS
             persistentClients.forEach { (clientId, subscriptionQos) ->
@@ -2705,7 +2631,7 @@ open class SessionHandler(
                     }
 
                     // Queue-first for persistent session online clients: queue first
-                    // Triggers are sent after DB write completes (in queueWorkerThread)
+                    // Triggers are sent after DB write completes (see msgAddQueue)
                     if (persistentOnline.isNotEmpty()) {
                         persistentOnline.forEach { (clientId, _) ->
                             enqueueMessage(messageForClient(clientId, m), listOf(clientId))

@@ -9,6 +9,7 @@ import at.rocworks.stores.QueueStoreType
 import io.vertx.core.AbstractVerticle
 import io.vertx.core.Future
 import io.vertx.core.Promise
+import org.postgresql.PGStatement
 import java.sql.*
 
 /**
@@ -230,6 +231,7 @@ class QueueStorePostgres(
                 if (large.isNotEmpty()) {
                     val sql = "DELETE FROM $tableName WHERE client_id = ? AND message_uuid = ANY (?)"
                     connection.prepareStatement(sql).use { ps ->
+                        planForEachExecution(ps)
                         large.forEach { (clientId, messageUuids) ->
                             ps.setString(1, clientId)
                             ps.setArray(2, connection.createArrayOf("text", messageUuids.toTypedArray()))
@@ -471,12 +473,22 @@ class QueueStorePostgres(
         }
     }
 
+    /**
+     * For statements with a list of messages. The plan that PostgreSQL keeps for a prepared statement can be
+     * from when the queue was short, then it compares every message of the client with the whole list. That
+     * takes seconds in a long queue.
+     */
+    private fun planForEachExecution(statement: PreparedStatement) {
+        statement.unwrap(PGStatement::class.java).prepareThreshold = 0
+    }
+
     /** Writes the states of one client that have the same stage. */
     private fun updateGroup(connection: Connection, group: List<DeliveryState>) {
         val packetIds = "WHEN ? THEN ? ".repeat(group.size)
         val sql = "UPDATE $tableName SET stage = ?, packet_id = CASE message_uuid ${packetIds}END " +
             "WHERE client_id = ? AND message_uuid = ANY (?)"
         connection.prepareStatement(sql).use { ps ->
+            planForEachExecution(ps)
             var i = 1
             ps.setInt(i++, group[0].stage)
             group.forEach { state ->
