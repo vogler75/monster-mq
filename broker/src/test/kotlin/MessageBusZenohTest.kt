@@ -21,6 +21,7 @@ import io.zenoh.bytes.ZBytes
 import io.zenoh.exceptions.ZError
 import io.zenoh.handlers.Callback
 import io.zenoh.keyexpr.KeyExpr
+import io.zenoh.pubsub.PutOptions
 import io.zenoh.query.GetOptions
 import io.zenoh.query.Reply
 import io.zenoh.sample.Sample
@@ -565,6 +566,40 @@ class MessageBusZenohTest {
             val config = JsonObject().put("Queries", JsonObject().put(name, 0))
             val error = assertThrows(IllegalArgumentException::class.java) { MessageBusZenoh("a", config) }
             assertTrue(error.message, error.message!!.contains("Zenoh.Queries.$name"))
+        }
+    }
+
+    @Test
+    fun `brokers with the same NodeName receive each other and log a warning`() {
+        captureWarnings { warnings ->
+            val first = startBridge("same", "r/$PROBE")
+            val second = startBridge("same", "r/$PROBE")
+            repeat(3) { first.bus.publishMessageToBus(message("first/$it")) }
+            await("the messages") { second.topics.size == 3 }
+            // The own messages do not come back
+            assertEquals(emptyList<String>(), first.topics)
+            assertEquals(1, warnings.count { it.contains("uses the NodeName [same]") })
+
+            second.bus.publishMessageToBus(message("second"))
+            await("the message") { first.topics == listOf("second") }
+            assertEquals(2, warnings.count { it.contains("uses the NodeName [same]") })
+        }
+    }
+
+    @Test
+    fun `a message of the previous run is delivered without a warning about the NodeName`() {
+        fun put(topic: String, time: Instant) = router.put(KeyExpr.tryFrom("r/$topic"), ZBytes.from("v"), PutOptions().apply {
+            val message = BrokerMessage(topicName = topic, payload = ByteArray(0), qosLevel = 1, isRetain = false, clientId = "test", time = time)
+            attachment = ZBytes.from(ZenohMessageEnvelope.encode("a", "other run", message))
+        })
+        captureWarnings { warnings ->
+            val bridge = startBridge("a", "r/$PROBE")
+            put("before", Instant.now().minusSeconds(60))
+            await("the old message") { bridge.topics == listOf("before") }
+            assertEquals(emptyList<String>(), warnings)
+            put("after", Instant.now())
+            await("the new message") { bridge.topics == listOf("before", "after") }
+            assertEquals(1, warnings.size)
         }
     }
 

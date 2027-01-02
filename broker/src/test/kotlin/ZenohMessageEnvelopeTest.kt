@@ -33,7 +33,7 @@ class ZenohMessageEnvelopeTest {
         val decoded = ZenohMessageEnvelope.decode(
             message.topicName,
             message.payload,
-            ZenohMessageEnvelope.encode("broker-a", message)
+            ZenohMessageEnvelope.encode("broker-a", "run-1", message)
         )
 
         assertEquals("broker-a", decoded.origin)

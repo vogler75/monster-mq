@@ -10,11 +10,13 @@ import java.util.Base64
 object ZenohMessageEnvelope {
     private const val VERSION = 1
 
-    data class Decoded(val origin: String?, val message: BrokerMessage)
+    /** @param instance random id of the broker run that sent the message, because [origin] may be used twice by mistake */
+    data class Decoded(val origin: String?, val instance: String?, val message: BrokerMessage)
 
-    fun encode(origin: String, message: BrokerMessage): ByteArray = JsonObject()
+    fun encode(origin: String, instance: String, message: BrokerMessage): ByteArray = JsonObject()
         .put("version", VERSION)
         .put("origin", origin)
+        .put("instance", instance)
         .put("messageUuid", message.messageUuid)
         .put("messageId", message.messageId)
         .put("qos", message.qosLevel)
@@ -57,6 +59,7 @@ object ZenohMessageEnvelope {
 
             Decoded(
                 origin = json.getString("origin"),
+                instance = json.getString("instance"),
                 message = BrokerMessage(
                     messageUuid = json.getString("messageUuid", Utils.getUuid()),
                     messageId = json.getInteger("messageId", 0),
@@ -86,6 +89,7 @@ object ZenohMessageEnvelope {
     /** Message from an application that does not send the MonsterMQ attachment. */
     fun nativeMessage(topic: String, payload: ByteArray, isRetain: Boolean = false) = Decoded(
         origin = null,
+        instance = null,
         message = BrokerMessage(
             messageUuid = Utils.getUuid(),
             messageId = 0,

@@ -104,6 +104,12 @@ Zenoh:
     - tcp/zenoh-router-2.example:7447
 ```
 
+### NodeName
+
+Every broker needs its own `NodeName`. It identifies the broker in query replies and log messages. If two
+brokers use the same name, for example after copying a configuration, they still exchange messages, and both
+log a warning. A wildcard query then returns only one of their two replies.
+
 ### Connection
 
 The broker starts even if it cannot open the Zenoh session, for example because the router is not running

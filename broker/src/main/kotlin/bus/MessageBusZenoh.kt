@@ -22,6 +22,8 @@ import io.zenoh.qos.Reliability
 import io.zenoh.sample.Sample
 import io.zenoh.sample.SampleKind
 import io.zenoh.query.Query
+import java.time.Instant
+import java.util.UUID
 import java.util.concurrent.Callable
 
 class MessageBusZenoh(
@@ -50,6 +52,10 @@ class MessageBusZenoh(
     private val rejectedSampleWarning = RateLimitedWarning(logger)
     private val consumeWarning = RateLimitedWarning(logger)
     @Volatile private var callback: ((BrokerMessage) -> Unit)? = null
+
+    private val instanceId = UUID.randomUUID().toString()
+    private val startTime = Instant.now()
+    private val foreignInstances = SeenMessages(maxSize = 1_000, ttlMs = Long.MAX_VALUE)
 
     private val seenMessages = SeenMessages(cacheSize, ttlMs)
 
@@ -105,7 +111,7 @@ class MessageBusZenoh(
         session: Session, allowFilters: List<String>, subscriptionFilters: List<String>, subscriptionKeys: List<KeyExpr>
     ): AutoCloseable {
         val queryHandler = ZenohQueryHandler(
-            brokerId, localPrefix, remotePrefix, allowFilters, ::isAllowed, currentValueStores, queryLimits, logger
+            brokerId, instanceId, localPrefix, remotePrefix, allowFilters, ::isAllowed, currentValueStores, queryLimits, logger
         )
         try {
             val subscribers = subscriptionKeys.mapIndexed { index, key ->
@@ -164,7 +170,7 @@ class MessageBusZenoh(
             val options = PutOptions().apply {
                 encoding = Encoding.APPLICATION_OCTET_STREAM
                 reliability = Reliability.RELIABLE
-                attachment = ZBytes.from(ZenohMessageEnvelope.encode(brokerId, message))
+                attachment = ZBytes.from(ZenohMessageEnvelope.encode(brokerId, instanceId, message))
             }
             session.put(KeyExpr.tryFrom(zenohKey), ZBytes.from(message.payload), options)
         } catch (error: Exception) {
@@ -188,11 +194,18 @@ class MessageBusZenoh(
             } else {
                 ZenohMessageEnvelope.decode(topic, sample.payload.toBytes(), sample.attachment?.toBytes())
             }
-            if (decoded.origin == brokerId || !remember(decoded.message.messageUuid)) return
+            if (decoded.instance == instanceId || !remember(decoded.message.messageUuid)) return
+            if (decoded.origin == brokerId) checkNodeName(decoded)
             vertx.runOnContext { callback?.invoke(decoded.message) }
         } catch (error: Exception) {
             consumeWarning.warn { "Failed to consume Zenoh sample: ${error.message}" }
         }
+    }
+
+    private fun checkNodeName(decoded: ZenohMessageEnvelope.Decoded) {
+        // An older message can come from the previous run of this broker
+        if (decoded.message.time.isBefore(startTime) || !foreignInstances.add(decoded.instance.orEmpty())) return
+        logger.warning("Another broker in the Zenoh network uses the NodeName [$brokerId] too. Every broker needs its own NodeName")
     }
 
     private fun isAllowed(topic: String): Boolean =

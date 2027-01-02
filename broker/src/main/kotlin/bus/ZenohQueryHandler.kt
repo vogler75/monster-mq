@@ -29,6 +29,7 @@ import java.util.logging.Logger
  */
 internal class ZenohQueryHandler(
     private val brokerId: String,
+    private val instanceId: String,
     private val localPrefix: String,
     private val remotePrefix: String,
     private val allowFilters: List<String>,
@@ -166,7 +167,7 @@ internal class ZenohQueryHandler(
     private fun replyMessage(query: PendingQuery, message: BrokerMessage) {
         val options = ReplyOptions().apply {
             encoding = Encoding.APPLICATION_OCTET_STREAM
-            attachment = ZBytes.from(ZenohMessageEnvelope.encode(brokerId, message))
+            attachment = ZBytes.from(ZenohMessageEnvelope.encode(brokerId, instanceId, message))
         }
         query.finish { it.reply(it.keyExpr, ZBytes.from(message.payload), options) }
     }
