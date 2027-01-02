@@ -24,7 +24,6 @@ import io.zenoh.sample.SampleKind
 import io.zenoh.query.CallbackQueryable
 import io.zenoh.query.Query
 import io.zenoh.query.ReplyOptions
-import java.util.LinkedHashMap
 import java.util.concurrent.Callable
 
 class MessageBusZenoh(
@@ -52,9 +51,7 @@ class MessageBusZenoh(
     private val consumeWarning = RateLimitedWarning(logger)
     @Volatile private var callback: ((BrokerMessage) -> Unit)? = null
 
-    private val seenMessages = object : LinkedHashMap<String, Long>(1024, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean = size > cacheSize
-    }
+    private val seenMessages = SeenMessages(cacheSize, ttlMs)
 
     init {
         require(brokerId.isNotBlank()) { "NodeName must not be blank when Zenoh is enabled" }
@@ -271,15 +268,5 @@ class MessageBusZenoh(
 
     override fun rememberMessageUuid(messageUuid: String): Boolean = remember(messageUuid)
 
-    private fun remember(messageUuid: String): Boolean = synchronized(seenMessages) {
-        val now = System.currentTimeMillis()
-        val iterator = seenMessages.entries.iterator()
-        while (iterator.hasNext()) {
-            if (now - iterator.next().value > ttlMs) iterator.remove()
-        }
-        if (seenMessages.containsKey(messageUuid)) false else {
-            seenMessages[messageUuid] = now
-            true
-        }
-    }
+    private fun remember(messageUuid: String): Boolean = seenMessages.add(messageUuid)
 }

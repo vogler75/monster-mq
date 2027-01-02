@@ -20,6 +20,7 @@ import io.zenoh.sample.Sample
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -249,6 +250,20 @@ class MessageBusZenohTest {
         handler.saveMessage(delete)
         await("the removal of the retained message") { retainedStore["plant/x"] == null }
         assertNull(lastValueStore["plant/x"])
+    }
+
+    @Test
+    fun `remembering a message takes the same time with a full cache`() {
+        val bus = MessageBusZenoh("a", JsonObject().put("RemotePrefix", "r"))
+        repeat(100_000) { bus.rememberMessageUuid("old-$it") }
+
+        val start = System.nanoTime()
+        repeat(20_000) { assertTrue(bus.rememberMessageUuid("new-$it")) }
+        val ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+
+        // Milliseconds are normal; a scan of the cache for every message needs several seconds
+        assertTrue("20,000 messages took $ms ms", ms < 1_000)
+        assertFalse(bus.rememberMessageUuid("new-0"))
     }
 
     private companion object {
