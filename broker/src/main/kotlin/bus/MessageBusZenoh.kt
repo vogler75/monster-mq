@@ -46,6 +46,9 @@ class MessageBusZenoh(
     private var session: Session? = null
     private val subscribers = mutableListOf<CallbackSubscriber>()
     private val queryables = mutableListOf<CallbackQueryable>()
+    private val publishWarning = RateLimitedWarning(logger)
+    private val rejectedSampleWarning = RateLimitedWarning(logger)
+    private val consumeWarning = RateLimitedWarning(logger)
     @Volatile private var callback: ((BrokerMessage) -> Unit)? = null
 
     private val seenMessages = object : LinkedHashMap<String, Long>(1024, 0.75f, true) {
@@ -57,6 +60,8 @@ class MessageBusZenoh(
         require(mode in setOf("client", "peer")) { "Zenoh.Mode must be client or peer" }
         require(cacheSize > 0) { "Zenoh.Deduplication.CacheSize must be greater than zero" }
         require(ttlMs > 0) { "Zenoh.Deduplication.TtlSeconds must be greater than zero" }
+        require(localPrefix.none { it == '+' || it == '#' }) { "Zenoh.LocalPrefix must not contain wildcards" }
+        require(remotePrefix.none { it in "*$?#" }) { "Zenoh.RemotePrefix must not contain any of * $ ? #" }
         if (mode == "client") require(endpoints.isNotEmpty()) { "Zenoh.Connect requires at least one locator in client mode" }
     }
 
@@ -71,9 +76,10 @@ class MessageBusZenoh(
             val config = Config.fromJson(configJson.encode())
             val opened = Zenoh.open(config)
             try {
-                val subscriptionKeys = ZenohTopicMapper.minimalFilters(allow)
-                    .mapNotNull { ZenohTopicMapper.subscriptionKey(it, localPrefix, remotePrefix) }
-                
+                val subscriptionFilters = subscriptionFilters()
+                val subscriptionKeys = subscriptionFilters
+                    .map { ZenohTopicMapper.subscriptionKey(it, localPrefix, remotePrefix)!! }
+
                 val declaredSubscribers = subscriptionKeys.map { key ->
                     opened.declareSubscriber(KeyExpr.tryFrom(key), Callback<Sample> { sample -> handleSample(sample) })
                 }
@@ -96,6 +102,17 @@ class MessageBusZenoh(
         }.onFailure { error ->
             startPromise.fail("Unable to start Zenoh federation: ${error.message}")
         }
+    }
+
+    /** The Allow filters limited to LocalPrefix, without those covered by another one. */
+    private fun subscriptionFilters(): List<String> {
+        val filters = allow.mapNotNull { filter ->
+            ZenohTopicMapper.restrictToPrefix(filter, localPrefix)
+                // A filter that is exactly LocalPrefix has no key if RemotePrefix is empty
+                ?.takeIf { ZenohTopicMapper.subscriptionKey(it, localPrefix, remotePrefix) != null }
+                .also { if (it == null) logger.warning("Zenoh.Allow filter [$filter] matches nothing below LocalPrefix [$localPrefix] and is ignored") }
+        }
+        return ZenohTopicMapper.minimalFilters(filters)
     }
 
     override fun stop(stopPromise: Promise<Void>) {
@@ -128,27 +145,31 @@ class MessageBusZenoh(
             }
             session?.put(KeyExpr.tryFrom(zenohKey), ZBytes.from(message.payload), options)
         } catch (error: Exception) {
-            logger.warning("Failed to publish [${message.topicName}] to Zenoh: ${error.message}")
+            publishWarning.warn { "Failed to publish [${message.topicName}] to Zenoh: ${error.message}" }
         }
     }
 
     private fun handleSample(sample: Sample) {
         try {
             val key = sample.keyExpr.toString()
-            val topic = ZenohTopicMapper.mapToMqttTopic(key, localPrefix, remotePrefix) ?: return
+            val topic = ZenohTopicMapper.mapToMqttTopic(key, localPrefix, remotePrefix)
+            if (topic == null) {
+                rejectedSampleWarning.warn { "Rejected Zenoh sample with key [$key]: it does not map to a valid MQTT topic" }
+                return
+            }
             if (!isAllowed(topic)) return
 
             val decoded = ZenohMessageEnvelope.decode(topic, sample.payload.toBytes(), sample.attachment?.toBytes())
             if (decoded.origin == brokerId || !remember(decoded.message.messageUuid)) return
             vertx.runOnContext { callback?.invoke(decoded.message) }
         } catch (error: Exception) {
-            logger.warning("Failed to consume Zenoh sample: ${error.message}")
+            consumeWarning.warn { "Failed to consume Zenoh sample: ${error.message}" }
         }
     }
 
     private fun handleQuery(query: Query) {
         val key = query.keyExpr.toString()
-        val topicPattern = ZenohTopicMapper.mapToMqttTopic(key, localPrefix, remotePrefix) ?: return
+        val topicPattern = ZenohTopicMapper.mapQueryToMqttFilter(key, localPrefix, remotePrefix) ?: return
 
         try {
             val repliedTopics = mutableSetOf<String>()

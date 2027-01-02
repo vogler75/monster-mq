@@ -25,8 +25,8 @@ The ArchiveGroups and KafkaServer sections document record fields from the confi
 | `Zenoh.Mode` | `client`, `peer` | `peer` | Peer uses multicast discovery without a locator. Client connects to the configured Zenoh endpoints |
 | `Zenoh.Connect` | array | `[]` | Explicit Zenoh endpoints (e.g. tcp/router.example.org:7447). Required in client mode and optional in peer mode |
 | `Zenoh.RemotePrefix` | string | `monstermq/mqtt` | Root namespace prefix for MQTT topics on the Zenoh network. Set to empty string to federate directly under all Zenoh keys. |
-| `Zenoh.LocalPrefix` | string | — | Mount point prefix inside the local MQTT broker (e.g. data/zenoh) |
-| `Zenoh.Allow` | array | `["#"]` | Topic filters allowed for Zenoh publication federation |
+| `Zenoh.LocalPrefix` | string | — | Mount point prefix inside the local MQTT broker (e.g. data/zenoh). Matches complete topic levels and must not contain wildcards |
+| `Zenoh.Allow` | array | `["#"]` | Topic filters allowed for Zenoh publication federation, limited to the topics below LocalPrefix |
 | `Zenoh.Deny` | array | `["$SYS/#"]` | Topic filters blocked from Zenoh publication federation |
 | `Zenoh.Deduplication.CacheSize` | integer ≥ 1 | `100000` | Maximum message fingerprints cached for deduplication |
 | `Zenoh.Deduplication.TtlSeconds` | integer ≥ 1 | `300` | Time-to-live for deduplication fingerprints in seconds |

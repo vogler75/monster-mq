@@ -39,6 +39,45 @@ MQTT topic `factory/line1/temperature` maps to Zenoh key
 so native Zenoh applications can publish and subscribe directly. MonsterMQ metadata is carried
 in a versioned Zenoh attachment.
 
+## Topics and Zenoh keys
+
+`RemotePrefix` and `LocalPrefix` are written without leading or trailing slashes and match complete
+levels only: `LocalPrefix: data/zen` covers `data/zen` and `data/zen/x`, but not `data/zenoh`.
+The topic that equals `LocalPrefix` maps to the key that equals `RemotePrefix`.
+
+An `Allow` filter is limited to the topics below `LocalPrefix`. With `LocalPrefix: data/zenoh`, the
+filters `data/#` and `+/zenoh/#` both cover everything below the prefix. The broker logs a warning at
+startup for a filter that matches nothing there.
+
+### Encoding of special topics
+
+MQTT allows topics that are not legal Zenoh keys. The bridge encodes the affected levels in the key and
+decodes them on the other side, so every MQTT topic arrives unchanged on another MonsterMQ broker. All
+other topics are used as they are.
+
+| In the MQTT topic | In the Zenoh key |
+|---|---|
+| empty level (`/a`, `a/`, `a//b`) | `%00` |
+| `$` | `%24` |
+| `*` | `%2A` |
+| `?` | `%3F` |
+| `@` at the start of a level (Zenoh wildcards do not match such levels) | `%40` |
+| characters above U+FFFF, such as emojis (not supported by `zenoh-java`) | UTF-8 bytes, for example `%F0%9F%98%80` |
+| `%`, only where it would start one of the sequences above or `%25` | `%25` |
+
+For example, `/lead/x` becomes `%00/lead/x` and `price$/x` becomes `price%24/x`, while `humidity %/x`
+stays the same. Native applications must use the encoded form for such topics, also in subscriptions and
+queries. Anything else with a `%` in a native key is taken literally. All brokers need a version with
+this encoding.
+
+### Messages from native applications
+
+- A put becomes a QoS 0 message without the retain flag.
+- Puts and deletes whose key contains wildcards (`a/*`, `a/**`), or whose topic would contain `+` or `#`, are
+  rejected.
+
+Warnings about rejected samples and failed publications are limited to one every ten seconds for each kind.
+
 ## Semantics and limits
 
 - Federation forwards live publications with deduplication; it does not durably queue or replay missed publications after an outage.

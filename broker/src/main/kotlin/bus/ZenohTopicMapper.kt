@@ -1,104 +1,96 @@
 package at.rocworks.bus
 
-/** Converts validated MQTT topic filters and handles prefix translation to/from Zenoh key expressions. */
+/**
+ * Translates between local MQTT names and Zenoh key expressions.
+ *
+ * Concrete topics (samples, replies), MQTT filters (subscriptions) and Zenoh query expressions have separate
+ * functions: wildcards are only translated where they are wildcards. Levels that Zenoh cannot carry are
+ * percent-encoded in the key, see [encodeLevel].
+ */
 object ZenohTopicMapper {
-    
-    // Maps a local MQTT topic to a Zenoh key
+
+    private const val EMPTY_LEVEL = "%00"
+
+    // Besides the characters Zenoh forbids:
+    // - a leading @ marks a level that Zenoh wildcards do not match
+    // - zenoh-java rejects code points above U+FFFF in key expressions
+    // - % only needs escaping where the receiver would take it for an escape
+    private val toEscape = Regex("""[*$?]|^@|^%(?=40|00$)|%(?=24|25|2A|3F|F[0-4])|[\x{10000}-\x{10FFFF}]""")
+    private val escaped = Regex("""^%40|%(?:24|25|2A|3F)|%F[0-4](?:%[89AB][0-9A-F]){3}""")
+
+    /** Maps a concrete MQTT topic to its Zenoh key, or null if it is outside [localPrefix] or not a valid topic. */
     fun mapToZenohKey(topic: String, localPrefix: String, remotePrefix: String): String? {
-        val trimmedLocal = localPrefix.trim('/')
-        val trimmedRemote = remotePrefix.trim('/')
-        val topicNormalized = topic.trim('/')
-
-        val relativeTopic = if (trimmedLocal.isEmpty()) {
-            topicNormalized
-        } else {
-            if (!topicNormalized.startsWith(trimmedLocal)) {
-                return null
-            }
-            topicNormalized.removePrefix(trimmedLocal).trimStart('/')
-        }
-
-        if (relativeTopic.isEmpty()) return null
-        return if (trimmedRemote.isEmpty()) relativeTopic else "$trimmedRemote/$relativeTopic"
+        if (!isConcreteTopic(topic)) return null
+        return replacePrefix(topic, localPrefix.trim('/'), remotePrefix.trim('/')) { mapLevels(it, ::encodeLevel) }
     }
 
-    // Maps a Zenoh key back to a local MQTT topic
+    /**
+     * Maps the key of a received sample to its MQTT topic. Returns null if the key is outside [remotePrefix], has
+     * Zenoh wildcards or gives no valid MQTT topic.
+     */
     fun mapToMqttTopic(zenohKey: String, localPrefix: String, remotePrefix: String): String? {
-        val trimmedLocal = localPrefix.trim('/')
-        val trimmedRemote = remotePrefix.trim('/')
-        val keyNormalized = zenohKey.trim('/')
+        if (zenohKey.contains('*')) return null
+        return replacePrefix(zenohKey, remotePrefix.trim('/'), localPrefix.trim('/')) { mapLevels(it, ::decodeLevel) }
+            ?.takeIf(::isConcreteTopic)
+    }
 
-        val relativeTopic = if (trimmedRemote.isEmpty()) {
-            keyNormalized
-        } else {
-            if (!keyNormalized.startsWith(trimmedRemote)) {
-                return null
-            }
-            keyNormalized.removePrefix(trimmedRemote).trimStart('/')
-        }
-
-        if (relativeTopic.isEmpty()) return null
-
-        val mqttTopic = if (relativeTopic.contains('*')) {
-            relativeTopic.split('/').joinToString("/") { level ->
+    /** Maps the key expression of a Zenoh query to an MQTT filter for the message stores. */
+    fun mapQueryToMqttFilter(queryKey: String, localPrefix: String, remotePrefix: String): String? {
+        // In a key expression these are ordinary characters, and no MQTT topic contains them
+        if (queryKey.contains('+') || queryKey.contains('#')) return null
+        return replacePrefix(queryKey, remotePrefix.trim('/'), localPrefix.trim('/')) { relative ->
+            mapLevels(relative) { level ->
                 when (level) {
                     "*" -> "+"
                     "**" -> "#"
-                    else -> level
+                    else -> decodeLevel(level)
                 }
             }
-        } else {
-            relativeTopic
-        }
-        
-        return if (trimmedLocal.isEmpty()) {
-            mqttTopic
-        } else {
-            "$trimmedLocal/$mqttTopic"
         }
     }
 
-    // Maps a local MQTT filter pattern (which may contain wildcards) to a Zenoh key expression
+    /** Maps a local MQTT filter to a Zenoh key expression, or null if it matches nothing below [localPrefix]. */
     fun subscriptionKey(localFilter: String, localPrefix: String, remotePrefix: String): String? {
-        val trimmedLocal = localPrefix.trim('/')
-        val trimmedRemote = remotePrefix.trim('/')
-        val filterNormalized = localFilter.trim('/')
-
-        val relativeFilter = if (trimmedLocal.isEmpty()) {
-            filterNormalized
-        } else {
-            if (filterNormalized == "#" || filterNormalized == "+") {
-                "#"
-            } else {
-                if (!filterNormalized.startsWith(trimmedLocal)) {
-                    return null
-                }
-                filterNormalized.removePrefix(trimmedLocal).trimStart('/')
-            }
-        }
-
-        if (relativeFilter.isEmpty()) return null
-        return subscriptionKey(trimmedRemote, relativeFilter)
+        val filter = restrictToPrefix(localFilter, localPrefix) ?: return null
+        return replacePrefix(filter, localPrefix.trim('/'), remotePrefix.trim('/')) { subscriptionKey("", it) }
     }
 
-    // Original helper to map relative filter to Zenoh key expression
+    /** Maps an MQTT filter relative to the prefixes to a Zenoh key expression below [prefix]. */
     fun subscriptionKey(prefix: String, mqttFilter: String): String {
-        require(mqttFilter.isNotEmpty()) { "MQTT topic filter must not be empty" }
-        val levels = mqttFilter.split('/')
-        levels.forEachIndexed { index, level ->
-            require(level != "#" || index == levels.lastIndex) { "MQTT # wildcard must be the final level: $mqttFilter" }
-            require(!level.contains('#') || level == "#") { "MQTT # wildcard must occupy a complete level: $mqttFilter" }
-            require(!level.contains('+') || level == "+") { "MQTT + wildcard must occupy a complete level: $mqttFilter" }
-        }
-        val zenohFilter = levels.joinToString("/") {
-            when (it) {
+        requireValidFilter(mqttFilter)
+        val zenohFilter = mapLevels(mqttFilter) { level ->
+            when (level) {
                 "+" -> "*"
                 "#" -> "**"
-                else -> it
+                else -> encodeLevel(level)
             }
         }
         val prefixTrimmed = prefix.trim('/')
         return if (prefixTrimmed.isEmpty()) zenohFilter else "$prefixTrimmed/$zenohFilter"
+    }
+
+    /**
+     * Returns the MQTT filter for the topics that match [filter] and are at or below [localPrefix], or null if there
+     * are none. With the prefix `data/zenoh`, both `data/#` and `+/zenoh/#` become `data/zenoh/#`.
+     */
+    fun restrictToPrefix(filter: String, localPrefix: String): String? {
+        requireValidFilter(filter)
+        val prefix = localPrefix.trim('/')
+        if (prefix.isEmpty()) return filter
+
+        val filterLevels = filter.split('/')
+        val prefixLevels = prefix.split('/')
+        // MQTT: a wildcard in the first level does not match topics starting with $
+        if (prefix.startsWith('$') && filterLevels.first() in setOf("+", "#")) return null
+
+        prefixLevels.forEachIndexed { index, prefixLevel ->
+            when (filterLevels.getOrNull(index)) {
+                "#" -> return "$prefix/#"
+                "+", prefixLevel -> Unit
+                else -> return null
+            }
+        }
+        return (prefixLevels + filterLevels.drop(prefixLevels.size)).joinToString("/")
     }
 
     /** Remove filters whose complete language is already covered by another configured filter. */
@@ -120,5 +112,52 @@ object ZenohTopicMapper {
             index++
         }
         return index == b.size
+    }
+
+    /** Reversible encoding of one topic level. Ordinary levels stay unchanged. */
+    internal fun encodeLevel(level: String): String =
+        if (level.isEmpty()) EMPTY_LEVEL else toEscape.replace(level) { match ->
+            match.value.toByteArray(Charsets.UTF_8).joinToString("") { "%%%02X".format(it) }
+        }
+
+    /** Reverses [encodeLevel]. Anything that is not one of its escapes is ordinary text of a native key. */
+    internal fun decodeLevel(level: String): String =
+        if (level == EMPTY_LEVEL) "" else escaped.replace(level) { match ->
+            val bytes = match.value.split('%').drop(1).map { it.toInt(16).toByte() }.toByteArray()
+            String(bytes, Charsets.UTF_8).takeUnless { it.contains('\uFFFD') } ?: match.value
+        }
+
+    /**
+     * The path relative to [prefix] with its leading slash, empty if it equals the prefix, or null if it is outside.
+     * Keeping the slash distinguishes `prefix` from `prefix/`, which are different MQTT topics.
+     */
+    private fun remainder(path: String, prefix: String): String? = when {
+        prefix.isEmpty() -> "/$path"
+        path == prefix -> ""
+        path.startsWith("$prefix/") -> path.substring(prefix.length)
+        else -> null
+    }
+
+    private inline fun replacePrefix(path: String, from: String, to: String, convert: (String) -> String): String? {
+        val remainder = remainder(path, from) ?: return null
+        if (remainder.isEmpty()) return to.ifEmpty { null }
+        val converted = convert(remainder.substring(1))
+        return if (to.isEmpty()) converted else "$to/$converted"
+    }
+
+    private inline fun mapLevels(path: String, crossinline convert: (String) -> String): String =
+        path.split('/').joinToString("/") { convert(it) }
+
+    private fun isConcreteTopic(topic: String): Boolean =
+        topic.isNotEmpty() && topic.none { it == '+' || it == '#' || it == '\u0000' }
+
+    private fun requireValidFilter(mqttFilter: String) {
+        require(mqttFilter.isNotEmpty()) { "MQTT topic filter must not be empty" }
+        val levels = mqttFilter.split('/')
+        levels.forEachIndexed { index, level ->
+            require(level != "#" || index == levels.lastIndex) { "MQTT # wildcard must be the final level: $mqttFilter" }
+            require(!level.contains('#') || level == "#") { "MQTT # wildcard must occupy a complete level: $mqttFilter" }
+            require(!level.contains('+') || level == "+") { "MQTT + wildcard must occupy a complete level: $mqttFilter" }
+        }
     }
 }

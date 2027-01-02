@@ -135,14 +135,14 @@
           "type": "string",
           "title": "Local Prefix",
           "default": "",
-          "description": "Mount point prefix inside the local MQTT broker (e.g. data/zenoh)"
+          "description": "Mount point prefix inside the local MQTT broker (e.g. data/zenoh). Matches complete topic levels and must not contain wildcards"
         },
         "Allow": {
           "type": "array",
           "title": "Allow Filter",
           "items": { "type": "string", "minLength": 1 },
           "default": ["#"],
-          "description": "Topic filters allowed for Zenoh publication federation"
+          "description": "Topic filters allowed for Zenoh publication federation, limited to the topics below LocalPrefix"
         },
         "Deny": {
           "type": "array",
