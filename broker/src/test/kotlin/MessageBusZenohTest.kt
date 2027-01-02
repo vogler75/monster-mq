@@ -2,6 +2,11 @@ package at.rocworks
 
 import at.rocworks.bus.MessageBusZenoh
 import at.rocworks.data.BrokerMessage
+import at.rocworks.handlers.ArchiveGroup
+import at.rocworks.handlers.MessageHandler
+import at.rocworks.stores.MessageArchiveType
+import at.rocworks.stores.MessageStoreMemory
+import at.rocworks.stores.MessageStoreType
 import io.vertx.core.Vertx
 import io.vertx.core.json.JsonArray
 import io.vertx.core.json.JsonObject
@@ -13,7 +18,10 @@ import io.zenoh.handlers.Callback
 import io.zenoh.keyexpr.KeyExpr
 import io.zenoh.sample.Sample
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -213,6 +221,34 @@ class MessageBusZenohTest {
 
         await("the last sample") { "\$a/end" in bridge.topics }
         assertEquals(listOf("\$a/x", "\$a/end"), bridge.topics)
+    }
+
+    @Test
+    fun `a native delete clears the retained message and the last value`() {
+        val retainedStore = MessageStoreMemory("Retained")
+        val lastValueStore = MessageStoreMemory("Lastval")
+        val group = ArchiveGroup("Default", listOf("#"), false, MessageStoreType.MEMORY, MessageArchiveType.NONE, databaseConfig = JsonObject())
+        ArchiveGroup::class.java.getDeclaredField("lastValStore").apply { isAccessible = true }.set(group, lastValueStore)
+        val handler = MessageHandler(retainedStore, listOf(group))
+        vertx.deployVerticle(handler).toCompletionStage().toCompletableFuture().get(20, TimeUnit.SECONDS)
+        handler.registerArchiveGroup(group)
+
+        handler.saveMessage(BrokerMessage(topicName = "plant/x", payload = "1".toByteArray(), qosLevel = 0, isRetain = true, clientId = "test"))
+        await("the retained message") { retainedStore["plant/x"] != null }
+        assertNotNull(lastValueStore["plant/x"])
+
+        val bridge = startBridge("a", "r/$PROBE")
+        router.delete(KeyExpr.tryFrom("r/plant/x"))
+        await("the delete") { bridge.received.isNotEmpty() }
+
+        val delete = bridge.received.single()
+        assertEquals("plant/x", delete.topicName)
+        assertTrue(delete.isRetain)
+        assertArrayEquals(ByteArray(0), delete.payload)
+
+        handler.saveMessage(delete)
+        await("the removal of the retained message") { retainedStore["plant/x"] == null }
+        assertNull(lastValueStore["plant/x"])
     }
 
     private companion object {

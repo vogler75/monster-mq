@@ -74,8 +74,10 @@ this encoding.
 ### Messages from native applications
 
 - A put becomes a QoS 0 message without the retain flag.
+- A delete becomes an empty message with the retain flag. As in MQTT, this clears the retained message and
+  the last value of the topic, and subscribers receive the empty message.
 - Puts and deletes whose key contains wildcards (`a/*`, `a/**`), or whose topic would contain `+` or `#`, are
-  rejected.
+  rejected. To clear several topics, send one delete for each of them.
 
 Warnings about rejected samples and failed publications are limited to one every ten seconds for each kind.
 

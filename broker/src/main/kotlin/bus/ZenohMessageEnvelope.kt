@@ -83,7 +83,8 @@ object ZenohMessageEnvelope {
         }
     }
 
-    private fun nativeMessage(topic: String, payload: ByteArray) = Decoded(
+    /** Message from an application that does not send the MonsterMQ attachment. */
+    fun nativeMessage(topic: String, payload: ByteArray, isRetain: Boolean = false) = Decoded(
         origin = null,
         message = BrokerMessage(
             messageUuid = Utils.getUuid(),
@@ -91,7 +92,7 @@ object ZenohMessageEnvelope {
             topicName = topic,
             payload = payload,
             qosLevel = 0,
-            isRetain = false,
+            isRetain = isRetain,
             isDup = false,
             isQueued = false,
             clientId = "zenoh",

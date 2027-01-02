@@ -20,6 +20,7 @@ import io.zenoh.pubsub.CallbackSubscriber
 import io.zenoh.pubsub.PutOptions
 import io.zenoh.qos.Reliability
 import io.zenoh.sample.Sample
+import io.zenoh.sample.SampleKind
 import io.zenoh.query.CallbackQueryable
 import io.zenoh.query.Query
 import io.zenoh.query.ReplyOptions
@@ -163,7 +164,12 @@ class MessageBusZenoh(
             }
             if (!isAllowed(topic) || !isOwner(topic)) return
 
-            val decoded = ZenohMessageEnvelope.decode(topic, sample.payload.toBytes(), sample.attachment?.toBytes())
+            val decoded = if (sample.kind == SampleKind.DELETE) {
+                // MQTT clears a retained message with an empty retained publication
+                ZenohMessageEnvelope.nativeMessage(topic, ByteArray(0), isRetain = true)
+            } else {
+                ZenohMessageEnvelope.decode(topic, sample.payload.toBytes(), sample.attachment?.toBytes())
+            }
             if (decoded.origin == brokerId || !remember(decoded.message.messageUuid)) return
             vertx.runOnContext { callback?.invoke(decoded.message) }
         } catch (error: Exception) {
