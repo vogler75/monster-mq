@@ -35,6 +35,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.time.Duration
@@ -82,10 +83,11 @@ class MessageBusZenohTest {
         }
     }
 
-    private fun openRouterAt(endpoint: String): Session = Zenoh.open(Config.fromJson(JsonObject()
+    private fun openRouterAt(endpoint: String, extra: JsonObject = JsonObject()): Session = Zenoh.open(Config.fromJson(JsonObject()
         .put("mode", "router")
         .put("listen", JsonObject().put("endpoints", JsonArray().add(endpoint)))
         .put("scouting", JsonObject().put("multicast", JsonObject().put("enabled", false)))
+        .mergeIn(extra)
         .encode()))
 
     private fun deploy(bus: MessageBusZenoh): String =
@@ -111,7 +113,8 @@ class MessageBusZenohTest {
         allow: List<String> = listOf("#"),
         deny: List<String> = emptyList(),
         stores: List<IMessageStore> = emptyList(),
-        queries: JsonObject = JsonObject()
+        queries: JsonObject = JsonObject(),
+        extra: JsonObject = JsonObject()
     ): Bridge {
         val bus = MessageBusZenoh(name, JsonObject()
             .put("Mode", "client")
@@ -120,7 +123,8 @@ class MessageBusZenohTest {
             .put("LocalPrefix", localPrefix)
             .put("Allow", JsonArray(allow))
             .put("Deny", JsonArray(deny))
-            .put("Queries", queries)) { stores }
+            .put("Queries", queries)
+            .mergeIn(extra)) { stores }
         val messages = CopyOnWriteArrayList<BrokerMessage>()
         bus.subscribeToMessageBus { messages.add(it) }
         val deploymentId = deploy(bus)
@@ -673,7 +677,7 @@ class MessageBusZenohTest {
             // As the native code does, this ignores an interrupt
             while (stopped.count > 0) try { stopped.await() } catch (_: InterruptedException) { }
             Zenoh.open(Config.fromJson("""{"mode": "client", "connect": {"endpoints": ["$endpoint"]}}""")).also { opened = it }
-        }, setUp = { throw AssertionError("The session must not be used") }, Logger.getAnonymousLogger())
+        }, setUp = { throw AssertionError("The session must not be used") }, reason = { it.toString() }, Logger.getAnonymousLogger())
         val start = connection.start()
         assertTrue(opening.await(5, TimeUnit.SECONDS))
         connection.close()
@@ -701,6 +705,42 @@ class MessageBusZenohTest {
                     deploy(MessageBusZenoh("a", JsonObject().put("Mode", mode).put("Connect", JsonArray().add(invalid))))
                 }
             }
+        }
+    }
+
+    @Test
+    fun `a router with user and password accepts the bridge only with its credentials`() {
+        router.close()
+        val users = File.createTempFile("zenoh-users", ".txt").apply { deleteOnExit(); writeText("router:r-pw\nbroker:b-pw\n") }
+        router = openRouterAt(endpoint, JsonObject("""{"transport": {"auth": {"usrpwd":
+            {"user": "router", "password": "r-pw", "dictionary_file": "${users.path}"}}}}"""))
+
+        captureWarnings { warnings ->
+            listOf(JsonObject(), JsonObject().put("User", "broker").put("Password", "wrong-pw")).forEach { extra ->
+                startBridge("a", null, extra = extra).undeploy()
+            }
+            assertEquals(2, warnings.count { it.contains("Unable to open the Zenoh session") })
+            assertTrue(warnings.toString(), warnings.none { it.contains("wrong-pw") })
+        }
+
+        val bridge = startBridge("a", "r/$PROBE", extra = JsonObject().put("User", "broker").put("Password", "b-pw"))
+        put("r/x", "v")
+        await("the sample") { bridge.topics == listOf("x") }
+    }
+
+    @Test
+    fun `native settings let a peer listen on a fixed address`() {
+        router.close()
+        val offline = JsonObject().put("multicast", JsonObject().put("enabled", false))
+        val bridge = startBridge("a", null, extra = JsonObject().put("Mode", "peer").put("Connect", JsonArray())
+            .put("Config", JsonObject().put("scouting", offline).put("listen", JsonObject().put("endpoints", JsonArray().add(endpoint)))))
+
+        router = Zenoh.open(Config.fromJson(JsonObject().put("mode", "peer").put("scouting", offline)
+            .put("listen", JsonObject().put("endpoints", JsonArray()))
+            .put("connect", JsonObject().put("endpoints", JsonArray().add(endpoint))).encode()))
+        await("the connection of the other peer") {
+            put("r/x", "v")
+            "x" in bridge.topics
         }
     }
 

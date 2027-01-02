@@ -125,6 +125,23 @@
           "default": [],
           "description": "Explicit Zenoh endpoints (e.g. tcp/192.168.1.10:7447); required in client mode and optional in peer mode"
         },
+        "User": {
+          "type": "string",
+          "title": "User",
+          "description": "User name for routers and peers that require one. Set together with Password"
+        },
+        "Password": {
+          "type": "string",
+          "title": "Password",
+          "description": "Password of User. Use a TLS endpoint if the network is not trusted"
+        },
+        "Config": {
+          "type": "object",
+          "title": "Native Zenoh Configuration",
+          "description": "Additional settings in the format of the Zenoh configuration file, for example listen, scouting or transport. They are merged over the settings derived from this block. mode and connect.endpoints are not allowed here",
+          "not": { "required": ["mode"] },
+          "additionalProperties": true
+        },
         "RequireConnection": {
           "type": "boolean",
           "title": "Require Connection",

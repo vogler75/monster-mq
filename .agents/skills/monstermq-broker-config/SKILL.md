@@ -66,7 +66,11 @@ QueueStoreType: POSTGRES | MONGODB | SQLITE    # Defaults to DefaultStoreType or
 Zenoh:
   Enabled: false
   Mode: peer | client
-  Connect: []
+  Connect: []                 # e.g. ["tls/router:7447#root_ca_certificate_file=/path/ca.pem"]
+  User: ""                    # User and Password of the router, set both or none
+  Password: ""
+  Config: {}                  # Native Zenoh settings: listen, scouting, transport, ...
+  RequireConnection: false    # true: stop the broker if the first connection attempt fails
   RemotePrefix: "monstermq/mqtt"
   LocalPrefix: ""
   Queries:                    # Limits for Zenoh current-value queries

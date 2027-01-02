@@ -12,12 +12,14 @@ import java.util.logging.Logger
  * itself reconnects an open session, and this class only observes and logs the state.
  *
  * @param open opens a new session and may block
+ * @param reason describes an error without secrets
  * @param setUp declares everything on a new session and returns what has to be stopped before the session is closed
  */
 internal class ZenohConnection(
     private val description: String,
     private val open: () -> Session,
     private val setUp: (Session) -> AutoCloseable,
+    private val reason: (Throwable) -> String,
     private val logger: Logger,
     private val firstDelayMs: Long = 1_000,
     private val maxDelayMs: Long = 60_000
@@ -69,7 +71,7 @@ internal class ZenohConnection(
         } catch (error: Throwable) {
             synchronized(lock) {
                 if (!isClosed) {
-                    retryWarning.warn { "Unable to open the Zenoh session $description, trying again in the background: ${error.message}" }
+                    retryWarning.warn { "Unable to open the Zenoh session $description, trying again in the background: ${reason(error)}" }
                     executor.schedule(::connect, nextDelayMs, TimeUnit.MILLISECONDS)
                     nextDelayMs = (nextDelayMs * 2).coerceAtMost(maxDelayMs)
                 }
@@ -86,7 +88,7 @@ internal class ZenohConnection(
             if (linked) logger.info("Zenoh is connected to another node again")
             else logger.warning("Zenoh has lost the connection to all other nodes. Messages are not federated until it is back")
         } catch (error: Exception) {
-            logger.fine { "Unable to read the state of the Zenoh session: ${error.message}" }
+            logger.fine { "Unable to read the state of the Zenoh session: ${reason(error)}" }
         }
     }
 

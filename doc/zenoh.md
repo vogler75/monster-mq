@@ -89,7 +89,7 @@ Warnings about rejected samples and failed publications are limited to one every
 - Retained updates and retained deletions are replicated while brokers are connected.
 - `$SYS/#` is local by default. `Deny` takes precedence over `Allow`.
 - Kafka `Bus.Enabled` and `Zenoh.Enabled` are mutually exclusive.
-- Zenoh TLS, authentication, and access control are configured in the Zenoh router/network.
+- Access control is configured in the Zenoh router or network.
 - This feature does not provide shared sessions, global shared subscriptions, or client failover.
 
 For routed networks, NAT boundaries, or networks where multicast is unavailable, use explicit
@@ -103,6 +103,59 @@ Zenoh:
     - tcp/zenoh-router-1.example:7447
     - tcp/zenoh-router-2.example:7447
 ```
+
+### User and password
+
+```yaml
+Zenoh:
+  User: broker-a
+  Password: change-me
+```
+
+The router or peer on the other side must know the user. The password is sent in a challenge, but the
+messages are only encrypted with TLS.
+
+### TLS
+
+Add the parameters to the endpoint, separated by `#` from the address and by `;` from each other:
+
+```yaml
+Zenoh:
+  Mode: client
+  Connect:
+    - "tls/router.example.org:7447#root_ca_certificate_file=/etc/monstermq/ca.pem"
+```
+
+The host name must match the certificate of the router. Alternatively, set the files for all endpoints in
+`Config`, as below.
+
+### Native Zenoh settings
+
+`Config` takes any other setting of the
+[Zenoh configuration](https://zenoh.io/docs/manual/configuration/). It is merged over the settings that the
+broker derives from `Mode`, `Connect`, `User` and `Password`; lists are replaced. `mode` and
+`connect.endpoints` are not allowed there.
+
+```yaml
+Zenoh:
+  Mode: peer
+  Connect: ["tls/broker-b.example.org:7447"]
+  Config:
+    listen:
+      endpoints: ["tls/0.0.0.0:7447"]
+    scouting:
+      multicast:
+        enabled: false
+    transport:
+      link:
+        tls:
+          root_ca_certificate: /etc/monstermq/ca.pem
+          listen_certificate: /etc/monstermq/broker-a.pem
+          listen_private_key: /etc/monstermq/broker-a.key
+```
+
+Without `listen`, a peer accepts connections on a random port of all interfaces. The broker does not log
+passwords, keys or endpoint parameters.
 
 ### NodeName
 

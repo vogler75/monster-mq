@@ -24,6 +24,9 @@ The ArchiveGroups and KafkaServer sections document record fields from the confi
 | `Zenoh.Enabled` | boolean | `false` | Enable Zenoh publication federation transport |
 | `Zenoh.Mode` | `client`, `peer` | `peer` | Peer uses multicast discovery without a locator. Client connects to the configured Zenoh endpoints |
 | `Zenoh.Connect` | array | `[]` | Explicit Zenoh endpoints (e.g. tcp/router.example.org:7447). Required in client mode and optional in peer mode |
+| `Zenoh.User` | string | — | User name for routers and peers that require one. Set together with Password |
+| `Zenoh.Password` | string | — | Password of User. Use a TLS endpoint if the network is not trusted |
+| `Zenoh.Config` | object | — | Additional settings in the format of the Zenoh configuration file, for example listen, scouting or transport. They are merged over the settings derived from this block. mode and connect.endpoints are not allowed here |
 | `Zenoh.RequireConnection` | boolean | `false` | Stop the broker if the first attempt to open the Zenoh session fails. By default the broker starts without Zenoh and tries again in the background |
 | `Zenoh.RemotePrefix` | string | `monstermq/mqtt` | Root namespace prefix for MQTT topics on the Zenoh network. Set to empty string to federate directly under all Zenoh keys. |
 | `Zenoh.LocalPrefix` | string | — | Mount point prefix inside the local MQTT broker (e.g. data/zenoh). Matches complete topic levels and must not contain wildcards |

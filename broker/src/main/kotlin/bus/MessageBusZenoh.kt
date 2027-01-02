@@ -9,8 +9,6 @@ import io.vertx.core.AbstractVerticle
 import io.vertx.core.Future
 import io.vertx.core.Promise
 import io.vertx.core.json.JsonObject
-import io.vertx.core.json.JsonArray
-import io.zenoh.Config
 import io.zenoh.Session
 import io.zenoh.Zenoh
 import io.zenoh.bytes.Encoding
@@ -34,8 +32,7 @@ class MessageBusZenoh(
     override val isExternalTransport: Boolean = true
 
     private val logger = Utils.getLogger(this::class.java)
-    private val mode = zenohConfig.getString("Mode", "peer").lowercase()
-    private val endpoints = zenohConfig.getJsonArray("Connect")?.map { it.toString() } ?: emptyList()
+    private val sessionConfig = ZenohSessionConfig(zenohConfig)
     private val remotePrefix = (zenohConfig.getString("RemotePrefix") ?: DEFAULT_REMOTE_PREFIX).trim('/')
     private val localPrefix = zenohConfig.getString("LocalPrefix", "").trim('/')
     private val allow = zenohConfig.getJsonArray("Allow")?.map { it.toString() } ?: listOf("#")
@@ -61,16 +58,10 @@ class MessageBusZenoh(
 
     init {
         require(brokerId.isNotBlank()) { "NodeName must not be blank when Zenoh is enabled" }
-        require(mode in setOf("client", "peer")) { "Zenoh.Mode must be client or peer" }
         require(cacheSize > 0) { "Zenoh.Deduplication.CacheSize must be greater than zero" }
         require(ttlMs > 0) { "Zenoh.Deduplication.TtlSeconds must be greater than zero" }
         require(localPrefix.none { it == '+' || it == '#' }) { "Zenoh.LocalPrefix must not contain wildcards" }
         require(remotePrefix.none { it in "*$?#" }) { "Zenoh.RemotePrefix must not contain any of * $ ? #" }
-        endpoints.forEach {
-            // Zenoh reports an unknown protocol in the same way as an unreachable address
-            require(it.substringBefore('/') in PROTOCOLS) { "Zenoh.Connect contains an endpoint that does not start with one of $PROTOCOLS" }
-        }
-        if (mode == "client") require(endpoints.isNotEmpty()) { "Zenoh.Connect requires at least one locator in client mode" }
     }
 
     override fun start(startPromise: Promise<Void>) {
@@ -80,12 +71,13 @@ class MessageBusZenoh(
         val subscriptionKeys = subscriptionFilters
             .map { KeyExpr.tryFrom(ZenohTopicMapper.subscriptionKey(it, localPrefix, remotePrefix)!!) }
         // An invalid configuration is an error at startup, in contrast to an unreachable network
-        sessionConfig()
+        sessionConfig.create()
 
         val opening = ZenohConnection(
-            "as [$brokerId] in [$mode] mode to $endpoints using $subscriptionKeys",
-            open = { Zenoh.open(sessionConfig()) },
+            "as [$brokerId] in [${sessionConfig.mode}] mode to ${sessionConfig.endpointNames} using $subscriptionKeys",
+            open = { Zenoh.open(sessionConfig.create()) },
             setUp = { session -> declare(session, allowFilters, subscriptionFilters, subscriptionKeys) },
+            reason = sessionConfig::reason,
             logger
         )
         connection = opening
@@ -94,17 +86,11 @@ class MessageBusZenoh(
             else {
                 // Vert.x does not call stop after a failed start
                 opening.close()
-                startPromise.tryFail("Unable to start Zenoh federation: ${result.cause().message}")
+                startPromise.tryFail("Unable to start Zenoh federation: ${sessionConfig.reason(result.cause())}")
             }
         }
         // An address that does not answer must not delay the start of the broker
         if (!requireConnection) vertx.setTimer(FIRST_ATTEMPT_MS) { startPromise.tryComplete() }
-    }
-
-    private fun sessionConfig(): Config {
-        val json = JsonObject().put("mode", mode)
-        if (endpoints.isNotEmpty()) json.put("connect", JsonObject().put("endpoints", JsonArray(endpoints)))
-        return Config.fromJson(json.encode())
     }
 
     private fun declare(
@@ -218,7 +204,6 @@ class MessageBusZenoh(
     private companion object {
         const val DEFAULT_REMOTE_PREFIX = "monstermq/mqtt"
         const val FIRST_ATTEMPT_MS = 5_000L
-        val PROTOCOLS = setOf("tcp", "udp", "tls", "quic", "ws", "serial", "unixsock-stream", "unixpipe", "vsock")
 
         /** Retained messages come first, so they win over the last values of the archive groups. */
         fun deployedStores(): List<IMessageStore> = listOfNotNull(Monster.getRetainedStore()) +
