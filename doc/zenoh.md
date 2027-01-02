@@ -1,56 +1,84 @@
 # Zenoh federation
 
 MonsterMQ can federate live MQTT publications between independent brokers through
-[Eclipse Zenoh](https://zenoh.io/). Clients, sessions, subscriptions, queues, and ACLs remain
-local to each broker; publications received by one broker are made visible to subscribers on
-the others.
+[Eclipse Zenoh](https://zenoh.io/). A message that one broker receives is delivered to the subscribers of all
+of them. Clients, sessions, subscriptions, queues and ACLs remain local to each broker. Native Zenoh
+applications can take part too: the Zenoh payload is the unmodified MQTT payload, and the metadata of
+MonsterMQ travels in an attachment.
 
-## Peer discovery topology
+- Only live messages are federated. Messages that are published during an outage are not sent later.
+- Retained messages and their deletion are replicated while the brokers are connected.
+- There are no shared sessions, no shared subscriptions across brokers and no client failover. Use a
+  [cluster](clustering.md) for these.
+- Zenoh and the Kafka message bus (`Kafka.Bus.Enabled`) exclude each other.
 
-On the same LAN, configure every MonsterMQ broker as a Zenoh peer. The brokers discover one
-another using multicast and do not require a central router. Each broker must use a unique
-`NodeName` and the same `RemotePrefix`.
+## Getting started
+
+### Brokers in one LAN
+
+Configure every broker as a Zenoh peer. The peers discover each other through UDP multicast and need no
+router. Firewalls, VLANs and container networks often block multicast.
 
 ```yaml
 NodeName: broker-a
 
-Features:
-  Zenoh: true
-
 Zenoh:
   Enabled: true
   Mode: peer
-  RemotePrefix: monstermq/mqtt
-  Allow: ["#"]
-  Deny: ["$SYS/#"]
-  Deduplication:
-    CacheSize: 100000
-    TtlSeconds: 300
 ```
 
-Broker B uses the same configuration with `NodeName: broker-b`. Peer discovery normally requires
-both machines to share a multicast-capable network; UDP multicast must not be blocked by the host
-firewall, VLAN, or container network.
+The other brokers use the same configuration with their own `NodeName`.
+[`config-zenoh.yaml`](../broker/configs/config-zenoh.yaml) is a complete example.
 
-`Zenoh.Enabled` has no effect if `Features.Zenoh` is `false`. Both are needed; the feature is on by default.
+### Brokers in routed networks
 
-A starting configuration is available at [`config-zenoh.yaml`](../broker/configs/config-zenoh.yaml).
+Connect the brokers as clients to one or more Zenoh routers:
 
-MQTT topic `factory/line1/temperature` maps to Zenoh key
-`monstermq/mqtt/factory/line1/temperature`. The Zenoh payload is the unmodified MQTT payload,
-so native Zenoh applications can publish and subscribe directly. MonsterMQ metadata is carried
-in a versioned Zenoh attachment.
+```yaml
+Zenoh:
+  Enabled: true
+  Mode: client
+  Connect:
+    - tcp/zenoh-router-1.example:7447
+    - tcp/zenoh-router-2.example:7447
+```
+
+### Settings
+
+| Setting below `Zenoh` | Default | Meaning |
+|---|---|---|
+| `Enabled` | `false` | Switches the federation on. It also needs the feature `Features.Zenoh`, which is on by default |
+| `Mode` | `peer` | `peer` or `client` |
+| `Connect` | `[]` | Endpoints of routers or peers. Required in client mode |
+| `User`, `Password` | none | See [User and password](#user-and-password) |
+| `Config` | `{}` | See [Native Zenoh settings](#native-zenoh-settings) |
+| `RequireConnection` | `false` | See [Start and reconnection](#start-and-reconnection) |
+| `RemotePrefix` | `monstermq/mqtt` | See [Prefixes and filters](#prefixes-and-filters) |
+| `LocalPrefix` | empty | See [Prefixes and filters](#prefixes-and-filters) |
+| `Allow` | `["#"]` | Topic filters that are federated, in both directions |
+| `Deny` | `["$SYS/#"]` | Exceptions from `Allow` |
+| `Deduplication.CacheSize`, `.TtlSeconds` | `100000`, `300` | How many message ids are remembered, and how long. See [Delivery](#delivery) |
+| `Publish.*` | | See [Congestion](#congestion) |
+| `Queries.*` | | See [Query limits](#query-limits) |
 
 ## Topics and Zenoh keys
 
-`RemotePrefix` and `LocalPrefix` are written without leading or trailing slashes and match complete
-levels only: `LocalPrefix: data/zen` covers `data/zen` and `data/zen/x`, but not `data/zenoh`.
-The topic that equals `LocalPrefix` maps to the key that equals `RemotePrefix`.
+### Prefixes and filters
 
-An `Allow` filter is limited to the topics below `LocalPrefix`. With `LocalPrefix: data/zenoh`, the
-filters `data/#` and `+/zenoh/#` both cover everything below the prefix. The broker logs a warning at
-startup for a filter that matches nothing there. Messages are delivered once, even if several `Allow`
-filters match.
+A Zenoh key is the MQTT topic with `LocalPrefix` replaced by `RemotePrefix`. By default,
+`factory/line1/temperature` becomes `monstermq/mqtt/factory/line1/temperature`. All brokers of a federation
+need the same `RemotePrefix`. With `RemotePrefix: ""` the broker uses the root of the Zenoh network and
+exchanges data with every other application there.
+
+With a `LocalPrefix`, only the topics below it are federated, and received messages appear below it. Both
+prefixes match complete levels: `data/zen` covers `data/zen` and `data/zen/x`, but not `data/zenoh`. Leading
+and trailing slashes of the prefixes are ignored. The topic that equals `LocalPrefix` maps to the key that
+equals `RemotePrefix`.
+
+`Allow` and `Deny` contain local MQTT topic filters, and `Deny` takes precedence. They apply to sent and
+received messages and to queries. An `Allow` filter is limited to the topics below `LocalPrefix`: with
+`LocalPrefix: data/zenoh`, the filters `data/#` and `+/zenoh/#` both cover everything below the prefix. The
+broker logs a warning at startup for a filter that matches nothing there. Filters may overlap.
 
 ### Encoding of special topics
 
@@ -73,7 +101,10 @@ stays the same. Native applications must use the encoded form for such topics, a
 queries. Anything else with a `%` in a native key is taken literally. All brokers need a version with
 this encoding.
 
-### Messages from native applications
+## Native applications
+
+Applications read and write the keys above. Messages from MonsterMQ carry an attachment with JSON metadata, such
+as QoS, client id and the MQTT 5 properties; applications can ignore it. For messages without it:
 
 - A put becomes a QoS 0 message without the retain flag.
 - A delete becomes an empty message with the retain flag. As in MQTT, this clears the retained message and
@@ -83,26 +114,18 @@ this encoding.
 
 Warnings about rejected samples and failed publications are limited to one every ten seconds for each kind.
 
-## Semantics and limits
+## Connection
 
-- Federation forwards live publications with deduplication; it does not durably queue or replay missed publications after an outage.
-- Retained updates and retained deletions are replicated while brokers are connected.
-- `$SYS/#` is local by default. `Deny` takes precedence over `Allow`.
-- Kafka `Bus.Enabled` and `Zenoh.Enabled` are mutually exclusive.
-- Access control is configured in the Zenoh router or network.
-- This feature does not provide shared sessions, global shared subscriptions, or client failover.
+### Start and reconnection
 
-For routed networks, NAT boundaries, or networks where multicast is unavailable, use explicit
-router-backed client mode:
+The broker starts even if it cannot open the Zenoh session, for example because the router is not running
+yet. It tries again in the background, after one second and then with increasing delays of up to one minute.
+Set `RequireConnection: true` to stop the broker instead if the first attempt fails. An invalid
+configuration always stops it. In peer mode a session opens without other nodes, so there is nothing to
+wait for.
 
-```yaml
-Zenoh:
-  Enabled: true
-  Mode: client
-  Connect:
-    - tcp/zenoh-router-1.example:7447
-    - tcp/zenoh-router-2.example:7447
-```
+An open session reconnects by itself after an interruption. The broker logs when it has lost the connection
+to all other nodes and when it is back. Messages published in the meantime are not sent later.
 
 ### User and password
 
@@ -157,22 +180,21 @@ Zenoh:
 Without `listen`, a peer accepts connections on a random port of all interfaces. The broker does not log
 passwords, keys or endpoint parameters.
 
+## Delivery
+
+Each broker delivers a message once. It recognizes the copies by an id in the attachment, which it remembers
+for `Deduplication.TtlSeconds` and for at most `Deduplication.CacheSize` messages. Messages of native
+applications have no id; two equal puts are two messages. Messages of one publisher keep their order.
+
+Received messages go to local subscribers, retained store, archives and queues, but not back to Zenoh. MQTT
+ACLs are not checked for them, as the sending broker has already done it. Whoever can write to the Zenoh
+network can therefore publish on all allowed topics.
+
 ### NodeName
 
 Every broker needs its own `NodeName`. It identifies the broker in query replies and log messages. If two
 brokers use the same name, for example after copying a configuration, they still exchange messages, and both
 log a warning. A wildcard query then returns only one of their two replies.
-
-### Connection
-
-The broker starts even if it cannot open the Zenoh session, for example because the router is not running
-yet. It tries again in the background, after one second and then with increasing delays of up to one minute.
-Set `RequireConnection: true` to stop the broker instead if the first attempt fails. An invalid
-configuration always stops it. In peer mode a session opens without other nodes, so there is nothing to
-wait for.
-
-An open session reconnects by itself after an interruption. The broker logs when it has lost the connection
-to all other nodes and when it is back. Messages published in the meantime are not sent later.
 
 ### Congestion
 
@@ -196,6 +218,11 @@ Zenoh:
 QoS 1 and 2 publishers get their acknowledgement from the local broker and not from the others. Zenoh does
 not confirm the delivery, so the federation does not guarantee it for any QoS.
 
+### Brokers that are also linked by PeerLink
+
+Brokers can be linked by both PeerLink and Zenoh, and each message is still delivered once on every broker.
+See the [PeerLink guide](peerlink.md#zenoh-coexistence) for the limits.
+
 ### Metrics
 
 `messageBusOut` counts the messages that were handed to Zenoh while another node was connected, not the ones
@@ -203,10 +230,10 @@ that a filter or a full queue held back. Messages that Zenoh itself discards wit
 `messageBusIn` counts the messages that were received and accepted. Both also contain the traffic of the
 other links between brokers, such as PeerLink replicas.
 
-### Brokers that are also linked by PeerLink
+## Access control
 
-Brokers can be linked by both [PeerLink](peerlink.md#zenoh-coexistence) and Zenoh. Each message is still
-delivered once on every broker. See there for the limits.
+MonsterMQ users and ACLs do not apply to the Zenoh network. Protect it with user and password, TLS and the
+access control of the Zenoh routers, and limit the topics with `Allow` and `Deny`.
 
 ## Current-value queries
 
@@ -252,10 +279,6 @@ keys differ between brokers, callers receive the documents of all brokers with t
 If several brokers have a value for a query without wildcards, the default consolidation returns one of
 them; use the consolidation mode `NONE` to receive all.
 
-`LocalPrefix` selects/removes an MQTT-side prefix and is empty by default; `RemotePrefix` replaces it on
-the Zenoh side and defaults to `monstermq/mqtt`. With `RemotePrefix: ""` the broker uses the root of the
-Zenoh network and exchanges data with every other application there.
-
 Only topics below `LocalPrefix` that pass `Allow` and `Deny` are returned, and expired messages are left
 out. Per-user MQTT ACLs are not applied: anyone who can query the Zenoh network can read all allowed topics.
 Use the access control of the Zenoh network to restrict queries further.
@@ -285,3 +308,14 @@ Zenoh:
 A rejected or failed query, or one that is open while the broker stops, ends with a Zenoh error reply:
 `{"brokerId": "broker-a", "error": "Too many queries"}`. Problems that a database store only logs are not
 reported; the topics of that store are then missing.
+
+## Updating from earlier versions
+
+All brokers of a federation need the same version. Earlier ones encode special topics differently, and they
+do not see two brokers with the same `NodeName`.
+
+- `RemotePrefix` was empty by default and is now `monstermq/mqtt`. Set `RemotePrefix: ""` to stay at the root.
+- Replies to wildcard queries are one JSON document per broker instead of an array, also for a single match.
+- `Deny` also applies to queries.
+- The broker starts even if Zenoh is not reachable. `RequireConnection: true` restores the strict behaviour.
+- `Features.Zenoh: false` now disables Zenoh.

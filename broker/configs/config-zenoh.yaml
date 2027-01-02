@@ -14,6 +14,16 @@ Zenoh:
   Enabled: true
   # Locator-free discovery on the same LAN. Use client + Connect for routed networks/NAT.
   Mode: peer
+  # Connect:
+  #   - "tls/router.example.org:7447#root_ca_certificate_file=/etc/monstermq/ca.pem"
+  # User: broker-a
+  # Password: change-me
+  # true: stop the broker if the first connection attempt fails. Default: keep trying in the background
+  # RequireConnection: false
+  # Any other Zenoh setting, for example a fixed port and no multicast discovery
+  # Config:
+  #   listen: { endpoints: ["tcp/0.0.0.0:7447"] }
+  #   scouting: { multicast: { enabled: false } }
   RemotePrefix: monstermq/mqtt
   # Optional local mount point in our local MQTT broker (e.g. data/zenoh). Defaults to empty (no translation)
   # LocalPrefix: data/zenoh
@@ -24,6 +34,11 @@ Zenoh:
   Deduplication:
     CacheSize: 100000
     TtlSeconds: 300
+  # QOS: QoS 0 is dropped on a congested link, QoS 1 and 2 wait in a bounded queue
+  Publish:
+    CongestionControl: QOS
+    MaxQueued: 100000
+    MaxQueuedMb: 64
   # Limits for Zenoh queries that read the current values of this broker
   Queries:
     MaxConcurrent: 4
