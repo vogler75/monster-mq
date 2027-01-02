@@ -93,7 +93,7 @@ class MessageBusZenohTest {
     private fun startBridge(
         name: String,
         probeKey: String?,
-        remotePrefix: String = "r",
+        remotePrefix: String? = "r",
         localPrefix: String = "",
         allow: List<String> = listOf("#"),
         deny: List<String> = emptyList(),
@@ -103,7 +103,7 @@ class MessageBusZenohTest {
         val bus = MessageBusZenoh(name, JsonObject()
             .put("Mode", "client")
             .put("Connect", JsonArray().add(endpoint))
-            .put("RemotePrefix", remotePrefix)
+            .apply { if (remotePrefix != null) put("RemotePrefix", remotePrefix) }
             .put("LocalPrefix", localPrefix)
             .put("Allow", JsonArray(allow))
             .put("Deny", JsonArray(deny))
@@ -213,6 +213,23 @@ class MessageBusZenohTest {
 
         await("the exported topics") { "r" in keys }
         assertEquals(listOf("r/x", "r"), keys)
+    }
+
+    @Test
+    fun `the default remote prefix is monstermq mqtt and an empty one is the root`() {
+        val keys = CopyOnWriteArrayList<String>()
+        router.declareSubscriber(KeyExpr.tryFrom("**"), Callback<Sample> { keys.add(it.keyExpr.toString()) })
+        val default = startBridge("a", "monstermq/mqtt/$PROBE", remotePrefix = null)
+        val root = startBridge("b", PROBE, remotePrefix = "")
+        keys.clear()
+
+        default.bus.publishMessageToBus(message("x"))
+        root.bus.publishMessageToBus(message("y"))
+
+        await("the published topics") { keys.size == 2 }
+        assertEquals(setOf("monstermq/mqtt/x", "y"), keys.toSet())
+        await("the topic below the prefix") { "monstermq/mqtt/x" in root.topics }
+        assertEquals(emptyList<String>(), default.topics)
     }
 
     @Test

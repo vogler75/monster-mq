@@ -148,9 +148,9 @@ keys differ between brokers, callers receive the documents of all brokers with t
 If several brokers have a value for a query without wildcards, the default consolidation returns one of
 them; use the consolidation mode `NONE` to receive all.
 
-`LocalPrefix` selects/removes an MQTT-side prefix; `RemotePrefix` replaces it on
-the Zenoh side. Both default to empty strings. The explicit prefix in the example
-keeps broker publications under `monstermq/mqtt`.
+`LocalPrefix` selects/removes an MQTT-side prefix and is empty by default; `RemotePrefix` replaces it on
+the Zenoh side and defaults to `monstermq/mqtt`. With `RemotePrefix: ""` the broker uses the root of the
+Zenoh network and exchanges data with every other application there.
 
 Only topics below `LocalPrefix` that pass `Allow` and `Deny` are returned, and expired messages are left
 out. Per-user MQTT ACLs are not applied: anyone who can query the Zenoh network can read all allowed topics.

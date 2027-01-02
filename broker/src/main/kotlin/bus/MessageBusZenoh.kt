@@ -36,7 +36,7 @@ class MessageBusZenoh(
     private val logger = Utils.getLogger(this::class.java)
     private val mode = zenohConfig.getString("Mode", "peer").lowercase()
     private val endpoints = zenohConfig.getJsonArray("Connect")?.map { it.toString() } ?: emptyList()
-    private val remotePrefix = zenohConfig.getString("RemotePrefix", "").trim('/')
+    private val remotePrefix = (zenohConfig.getString("RemotePrefix") ?: DEFAULT_REMOTE_PREFIX).trim('/')
     private val localPrefix = zenohConfig.getString("LocalPrefix", "").trim('/')
     private val allow = zenohConfig.getJsonArray("Allow")?.map { it.toString() } ?: listOf("#")
     private val deny = zenohConfig.getJsonArray("Deny")?.map { it.toString() } ?: listOf("\$SYS/#")
@@ -196,6 +196,8 @@ class MessageBusZenoh(
     private fun remember(messageUuid: String): Boolean = seenMessages.add(messageUuid)
 
     private companion object {
+        const val DEFAULT_REMOTE_PREFIX = "monstermq/mqtt"
+
         /** Retained messages come first, so they win over the last values of the archive groups. */
         fun deployedStores(): List<IMessageStore> = listOfNotNull(Monster.getRetainedStore()) +
             Monster.getArchiveHandler()?.getDeployedArchiveGroups()?.values.orEmpty().mapNotNull { it.lastValStore }
