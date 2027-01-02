@@ -170,18 +170,7 @@ class MessageArchivePostgres (
                     var rowCount = 0
                     while (resultSet.next()) {
                         rowCount++
-                        val messageObj = JsonObject()
-                            .put("topic", resultSet.getString("topic") ?: topic)
-                            .put("timestamp", resultSet.getTimestamp("time").toInstant().toEpochMilli())
-                            .put("qos", resultSet.getInt("qos"))
-                            .put("client_id", resultSet.getString("client_id") ?: "")
-
-                        // Decode payload with priority: parsed JSON -> UTF-8 text -> base64.
-                        at.rocworks.stores.PayloadDecoder
-                            .decode(resultSet.getString("payload_json"), resultSet.getBytes("payload_blob"))
-                            .applyTo(messageObj)
-
-                        messages.add(messageObj)
+                        messages.add(historyRow(resultSet, topic))
                     }
                     val processingDuration = System.currentTimeMillis() - processingStart
                     logger.finer("PostgreSQL data processing took ${processingDuration}ms, processed $rowCount rows, returning ${messages.size()} messages")
@@ -202,25 +191,7 @@ class MessageArchivePostgres (
             db.connection?.let { connection ->
                 val resultVal = connection.createStatement().use { statement ->
                     statement.executeQuery(sql).use { resultSet ->
-                        val metaData = resultSet.metaData
-                        val columnCount = metaData.columnCount
-                        val result = JsonArray()
-
-                        // Add header row
-                        val header = JsonArray()
-                        for (i in 1..columnCount) {
-                            header.add(metaData.getColumnName(i))
-                        }
-                        result.add(header)
-
-                        // Add data rows
-                        while (resultSet.next()) {
-                            val row = JsonArray()
-                            for (i in 1..columnCount) {
-                                row.add(resultSet.getObject(i))
-                            }
-                            result.add(row)
-                        }
+                        val result = queryResult(resultSet)
                         logger.fine { "SQL query executed successfully with [${result.size()}] rows. [${Utils.getCurrentFunctionName()}]" }
                         result
                     }
@@ -359,11 +330,9 @@ class MessageArchivePostgres (
 
                 // Build aggregation expressions for each topic and field combination
                 for (topic in topics) {
-                    val topicAlias = topic.replace("/", "_").replace(".", "_")
                     val effectiveFields = if (fields.isEmpty()) listOf("") else fields
 
                     for (field in effectiveFields) {
-                        val fieldAlias = if (field.isEmpty()) "" else ".${field.replace(".", "_")}"
                         val valueExpr = if (field.isEmpty()) {
                             // Raw value - try payload_json first, then decode payload_blob as text
                             // COALESCE tries payload_json first, if null tries converting payload_blob to text
@@ -382,8 +351,7 @@ class MessageArchivePostgres (
                         }
 
                         for (func in functions) {
-                            val funcLower = func.lowercase()
-                            val colName = "$topic$fieldAlias" + "_$funcLower"
+                            val colName = aggregationColumn(topic, field, func)
                             columnNames.add(colName)
                             columns.add(colName)
 
@@ -584,6 +552,36 @@ class MessageArchivePostgres (
     }
 
     companion object {
+        internal fun historyRow(resultSet: ResultSet, topic: String): JsonObject {
+            val messageObj = JsonObject()
+                .put("topic", resultSet.getString("topic") ?: topic)
+                .put("timestamp", resultSet.getTimestamp("time").toInstant().toEpochMilli())
+                .put("qos", resultSet.getInt("qos"))
+                .put("client_id", resultSet.getString("client_id") ?: "")
+
+            // Decode payload with priority: parsed JSON -> UTF-8 text -> base64.
+            at.rocworks.stores.PayloadDecoder
+                .decode(resultSet.getString("payload_json"), resultSet.getBytes("payload_blob"))
+                .applyTo(messageObj)
+            return messageObj
+        }
+
+        /** A header row with the column names, then the data rows */
+        internal fun queryResult(resultSet: ResultSet): JsonArray {
+            val metaData = resultSet.metaData
+            val columns = 1..metaData.columnCount
+            val result = JsonArray().add(JsonArray(columns.map { metaData.getColumnName(it) }))
+            while (resultSet.next()) {
+                val row = JsonArray()
+                columns.forEach { row.add(resultSet.getObject(it)) }
+                result.add(row)
+            }
+            return result
+        }
+
+        internal fun aggregationColumn(topic: String, field: String, function: String): String =
+            topic + (if (field.isEmpty()) "" else ".${field.replace(".", "_")}") + "_${function.lowercase()}"
+
         // The raw payload as a number when it is a plain JSON number, else NULL. Casting a jsonb
         // object or non-numeric text to NUMERIC raises an error, so both casts are guarded.
         // encode(.., 'escape') never fails on invalid UTF-8, unlike convert_from.

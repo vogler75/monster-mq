@@ -51,7 +51,7 @@ mutation {
 | `topicFilter` | MQTT topic patterns to archive | `["sensors/#", "devices/+/data"]` |
 | `retainedOnly` | Archive only retained messages | `false` |
 | `lastValType` | Storage backend for current values | `POSTGRES`, `MEMORY`, `HAZELCAST` |
-| `archiveType` | Storage backend for historical data | `POSTGRES`, `CRATEDB`, `QUESTDB`, `MONGODB`, `SQLITE`, `NONE` |
+| `archiveType` | Storage backend for historical data | `POSTGRES`, `CRATEDB`, `QUESTDB`, `MONGODB`, `SQLITE`, `MONSTERDB`, `NONE` |
 | `lastValRetention` | Age limit for persistent stores; MEMORY uses a count such as `50k` | `"7d"`, `"24h"`, `"30m"` |
 | `archiveRetention` | How long to keep historical data | `"30d"`, `"1y"`, `"6M"` |
 | `purgeInterval` | How often to run cleanup | `"1h"`, `"6h"`, `"24h"` |
@@ -107,6 +107,37 @@ If omitted, the system uses `DEFAULT`.
 - Shared across cluster nodes
 - Automatic replication and failover
 - Good for cluster-wide current values
+
+### MonsterDB
+
+`MONSTERDB` stores the history as a time series in
+[MonsterDB](databases.md#monsterdb), which is made for archives that
+are larger than the memory. Cleanup by `archiveRetention` is fast for any number of
+messages. It differs from `POSTGRES` in these points:
+
+- **Same time:** if two messages have the same topic and the same microsecond, the
+  last one stays. PostgreSQL keeps the first one.
+- **Time zone:** the intervals of aggregations and the days of the statistics are
+  in UTC.
+- **Numbers:** a payload that is a plain number is also in the column `value`, for
+  example for Grafana. Aggregations skip everything that is not a number in JSON
+  notation, also `NaN`.
+- **Topic filters:** history queries support `+` and `#` as in MQTT.
+- **Size:** a message can have about 16 MiB and its topic about 16 KB. A larger one
+  is not stored, and the log contains a warning.
+- **Time:** a message with a time before 1678 or after 2261 is not stored, and the log
+  contains a warning.
+- **`payloadFormat: JSON`:** a payload above 1 MiB or with the character `\u0000` is
+  stored as binary data. Queries return it, but aggregations cannot use its fields.
+  Numbers can change their notation, for example `1.0` to `1`.
+
+If the group had the type `POSTGRES` on the same MonsterDB server before, its table
+is not a time series. The archive does not use it and logs an error. Drop the table,
+or use a group with another name. With `queueType: MEMORY` or `DISK` the messages
+wait until then.
+
+The same type is available for last values. They are an ordinary table with one row
+per topic.
 
 ### QuestDB and Kafka
 
@@ -303,6 +334,16 @@ Schema and payload columns differ by backend and payload format; use the store
 implementation instead of generic hand-written DDL. Enabling or disabling a
 group updates message routing without restarting the broker.
 
+An unreachable database does not prevent the start of a group or of the broker.
+The group waits at most 5 seconds for its last-value store, and the archive is
+always started in the background. The group tries again until it can connect and
+the table exists. Until then the messages wait in the queue of the group:
+
+- `queueType: NONE`: at most 10 seconds after the start of the group. Then they
+  are dropped with a warning in the log.
+- `queueType: MEMORY` or `DISK`: until the archive takes them, up to `queueSize`
+  messages.
+
 Groups can select a saved database connection through `databaseConnectionName`.
 Manage connections with `archiveGroup.createDatabaseConnection`,
 `updateDatabaseConnection`, and `deleteDatabaseConnection`. Buffering settings
@@ -367,7 +408,7 @@ The exported JSON uses the same format as the import files and can be used direc
 ### Database Requirements
 
 - Use shared PostgreSQL or MongoDB for cluster session, queue, and configuration stores.
-- Archive data can use a different supported backend, including CrateDB or QuestDB.
+- Archive data can use a different supported backend, including CrateDB, QuestDB or MonsterDB.
 - SQLite files are local and do not provide shared cluster state.
 - Nodes serving the same archive group must reach the same data.
 

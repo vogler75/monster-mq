@@ -1,7 +1,6 @@
 package at.rocworks.stores.postgres
 
 import at.rocworks.Utils
-import at.rocworks.stores.DatabaseConnection
 import at.rocworks.stores.DeviceConfig
 import at.rocworks.stores.DeviceConfigException
 import at.rocworks.stores.IDeviceConfigStore
@@ -25,8 +24,9 @@ class DeviceConfigStorePostgres(
     private val url: String,
     private val user: String,
     private val password: String,
-    private val schema: String? = null
-) : DatabaseConnection(Utils.getLogger(DeviceConfigStorePostgres::class.java), url, user, password), IDeviceConfigStore {
+    private val schema: String? = null,
+    private val dialect: PostgresDialect = PostgresDialect.PostgreSQL
+) : PostgresConnection(Utils.getLogger(DeviceConfigStorePostgres::class.java), url, user, password, dialect), IDeviceConfigStore {
 
     constructor(url: String, user: String, password: String, schema: String? = null) :
         this(Vertx.currentContext()?.owner() ?: Vertx.vertx(), url, user, password, schema)
@@ -84,6 +84,11 @@ class DeviceConfigStorePostgres(
             END
             ${'$'}${'$'};
         """
+
+        private val MIGRATE_SCHEMA_WITHOUT_DO = listOf(
+            "ALTER TABLE $TABLE_NAME ADD COLUMN IF NOT EXISTS type VARCHAR(255)",
+            "ALTER TABLE $TABLE_NAME DROP CONSTRAINT IF EXISTS deviceconfigs_namespace_key"
+        )
 
         private const val SELECT_BY_TYPE = """
             SELECT name, namespace, node_id, config, enabled, type, created_at, updated_at
@@ -169,7 +174,7 @@ class DeviceConfigStorePostgres(
 
             connection.createStatement().use { stmt ->
                 stmt.execute(CREATE_TABLE)
-                stmt.execute(MIGRATE_SCHEMA)
+                if (dialect.hasDoBlocks) stmt.execute(MIGRATE_SCHEMA) else MIGRATE_SCHEMA_WITHOUT_DO.forEach(stmt::execute)
                 stmt.execute(CREATE_INDEXES)
             }
             logger.fine("DeviceConfigStorePostgres initialized successfully")
@@ -314,7 +319,7 @@ class DeviceConfigStorePostgres(
                 stmt.setTimestamp(7, Timestamp.from(device.createdAt))
                 stmt.setTimestamp(8, Timestamp.from(now))
 
-                val rowsAffected = stmt.executeUpdate()
+                val rowsAffected = dialect.transaction(conn) { stmt.executeUpdate() }
                 if (rowsAffected > 0) {
                     updatedDevice
                 } else {
@@ -329,7 +334,7 @@ class DeviceConfigStorePostgres(
             val conn = connection ?: throw DeviceConfigException("Database connection not available")
             conn.prepareStatement(DELETE_BY_NAME).use { stmt ->
                 stmt.setString(1, name)
-                stmt.executeUpdate() > 0
+                dialect.transaction(conn) { stmt.executeUpdate() } > 0
             }
         }
     }
@@ -342,7 +347,7 @@ class DeviceConfigStorePostgres(
                 stmt.setTimestamp(2, Timestamp.from(Instant.now()))
                 stmt.setString(3, name)
 
-                val rowsAffected = stmt.executeUpdate()
+                val rowsAffected = dialect.transaction(conn) { stmt.executeUpdate() }
                 if (rowsAffected > 0) {
                     getDeviceSync(name)
                 } else {
@@ -360,7 +365,7 @@ class DeviceConfigStorePostgres(
                 stmt.setTimestamp(2, Timestamp.from(Instant.now()))
                 stmt.setString(3, name)
 
-                val rowsAffected = stmt.executeUpdate()
+                val rowsAffected = dialect.transaction(conn) { stmt.executeUpdate() }
                 if (rowsAffected > 0) {
                     getDeviceSync(name)
                 } else {
@@ -533,7 +538,7 @@ class DeviceConfigStorePostgres(
                         stmt.setString(13, type)
                         stmt.setTimestamp(14, now)
 
-                        stmt.executeUpdate()
+                        dialect.transaction(conn) { stmt.executeUpdate() }
                     }
 
                     imported++

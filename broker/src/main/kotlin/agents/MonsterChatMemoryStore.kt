@@ -3,7 +3,9 @@ package at.rocworks.agents
 import at.rocworks.Const
 import at.rocworks.Monster
 import at.rocworks.Utils
-import at.rocworks.stores.DatabaseConnection
+import at.rocworks.stores.monsterdb.MonsterDB
+import at.rocworks.stores.postgres.PostgresConnection
+import at.rocworks.stores.postgres.PostgresDialect
 import at.rocworks.stores.sqlite.SQLiteClient
 import at.rocworks.stores.sqlite.SQLiteDatabasePath
 import com.mongodb.client.MongoCollection
@@ -129,8 +131,9 @@ class PostgresChatMemoryPersistence(
     private val url: String,
     private val user: String,
     private val pass: String,
-    private val schema: String? = null
-) : DatabaseConnection(Utils.getLogger(PostgresChatMemoryPersistence::class.java), url, user, pass), IChatMemoryPersistence {
+    private val schema: String? = null,
+    private val dialect: PostgresDialect = PostgresDialect.PostgreSQL
+) : PostgresConnection(Utils.getLogger(PostgresChatMemoryPersistence::class.java), url, user, pass, dialect), IChatMemoryPersistence {
 
     private val logger = Utils.getLogger(PostgresChatMemoryPersistence::class.java)
     private val tableName = if (schema.isNullOrBlank()) "agent_chat_memory" else "$schema.agent_chat_memory"
@@ -203,7 +206,7 @@ class PostgresChatMemoryPersistence(
                 ps.setString(2, sessionId)
                 ps.setString(3, messagesJson)
                 ps.setInt(4, messageCount)
-                ps.executeUpdate()
+                dialect.transaction(ps.connection) { ps.executeUpdate() }
             }
         } catch (e: Exception) {
             logger.warning("Error saving Postgres chat memory for $agentName:$sessionId: ${e.message}")
@@ -216,7 +219,7 @@ class PostgresChatMemoryPersistence(
             connection?.prepareStatement(sql)?.use { ps ->
                 ps.setString(1, agentName)
                 ps.setString(2, sessionId)
-                ps.executeUpdate()
+                dialect.transaction(ps.connection) { ps.executeUpdate() }
             }
         } catch (e: Exception) {
             logger.warning("Error deleting Postgres chat memory for $agentName:$sessionId: ${e.message}")
@@ -426,6 +429,10 @@ class MonsterChatMemoryStore(
                             PostgresChatMemoryPersistence(url, user, pass, schema)
                         } else InMemoryChatMemoryPersistence()
                     } else InMemoryChatMemoryPersistence()
+                }
+                "MONSTERDB" -> {
+                    val access = MonsterDB.access(config)
+                    PostgresChatMemoryPersistence(access.url, access.user, access.password, dialect = MonsterDB)
                 }
                 "MONGODB" -> {
                     val mongoConfig = config.getJsonObject("MongoDB")

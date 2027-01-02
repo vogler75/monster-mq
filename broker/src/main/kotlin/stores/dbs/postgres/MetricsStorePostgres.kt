@@ -5,7 +5,6 @@ import at.rocworks.extensions.graphql.BrokerMetrics
 import at.rocworks.extensions.graphql.SessionMetrics
 import at.rocworks.extensions.graphql.MqttClientMetrics
 import at.rocworks.extensions.graphql.OpcUaDeviceMetrics
-import at.rocworks.stores.DatabaseConnection
 import at.rocworks.stores.IMetricsStoreAsync
 import at.rocworks.stores.MetricsStoreType
 import at.rocworks.stores.MetricKind
@@ -14,24 +13,28 @@ import io.vertx.core.Future
 import io.vertx.core.Promise
 import io.vertx.core.json.JsonObject
 import java.sql.Connection
+import java.sql.SQLException
 import java.sql.Timestamp
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.concurrent.Callable
+import java.util.concurrent.TimeUnit
 
 class MetricsStorePostgres(
     private val name: String,
     private val url: String,
     private val username: String,
     private val password: String,
-    private val schema: String? = null
+    private val schema: String? = null,
+    private val dialect: PostgresDialect = PostgresDialect.PostgreSQL
 ) : IMetricsStoreAsync {
 
     private val logger = Utils.getLogger(this::class.java, name)
     private lateinit var vertx: Vertx
 
-    private val db = object : DatabaseConnection(logger, url, username, password) {
+    private val db = object : PostgresConnection(logger, url, username, password, dialect) {
         override fun init(connection: Connection): Future<Void> {
+            dialect.metricsTimeSeries?.let { return initTimeSeries(connection, it) }
             val promise = Promise.promise<Void>()
             try {
                 connection.autoCommit = false
@@ -84,11 +87,45 @@ class MetricsStorePostgres(
         }
     }
 
+    @Volatile
+    private var isTableUsable = true
+
+    private fun initTimeSeries(connection: Connection, sql: String): Future<Void> = try {
+        connection.createStatement().use { it.execute(sql) }
+        val error = dialect.metricsTableError(connection)
+        isTableUsable = error == null
+        if (error == null) Future.succeededFuture() else {
+            connection.close()
+            Future.failedFuture(error)
+        }
+    } catch (e: SQLException) {
+        try { connection.close() } catch (_: SQLException) {}
+        Future.failedFuture(e)
+    }
+
+    private fun connection(): Connection = db.connection?.takeIf { isTableUsable } ?: throw IllegalStateException("Database connection not available")
+
+    /** A tag of a time series must not be empty */
+    private fun tag(identifier: String) = if (identifier.isEmpty() && dialect.metricsTimeSeries != null) "(empty)" else identifier
+
+    private fun commit(connection: Connection) {
+        if (!connection.autoCommit) connection.commit()
+    }
+
+    private fun rollback(connection: Connection) {
+        if (!connection.autoCommit) connection.rollback()
+    }
+
     override fun startStore(vertx: Vertx): Future<Void> {
         this.vertx = vertx
         val promise = Promise.promise<Void>()
         db.start(vertx, promise)
-        return promise.future()
+        if (dialect.metricsTimeSeries == null) return promise.future()
+        // The other stores can be in another database, so the broker does not wait for this one
+        return promise.future().timeout(5, TimeUnit.SECONDS).recover {
+            logger.warning("No metrics are stored until the database is available: ${it.message}")
+            Future.succeededFuture()
+        }
     }
 
     override fun stopStore(): Future<Void> {
@@ -104,7 +141,7 @@ class MetricsStorePostgres(
 
     override fun getName(): String = name
 
-    override fun getType(): MetricsStoreType = MetricsStoreType.POSTGRES
+    override fun getType(): MetricsStoreType = MetricsStoreType.valueOf(dialect.storeType)
 
     override fun storeBrokerMetrics(timestamp: Instant, nodeId: String, metrics: BrokerMetrics): Future<Void> =
         storeMetrics(MetricKind.BROKER, timestamp, nodeId, brokerMetricsToJson(metrics))
@@ -191,7 +228,7 @@ class MetricsStorePostgres(
     override fun purgeOldMetrics(olderThan: Instant): Future<Long> {
         return vertx.executeBlocking<Long>(Callable {
             try {
-                val connection = db.connection ?: throw IllegalStateException("Database connection not available")
+                val connection = connection()
 
                 val deleteSQL = """
                     DELETE FROM metrics
@@ -200,14 +237,14 @@ class MetricsStorePostgres(
 
                 connection.prepareStatement(deleteSQL).use { statement ->
                     statement.setTimestamp(1, Timestamp.from(olderThan))
-                    val deletedCount = statement.executeUpdate().toLong()
-                    connection.commit()
+                    val deletedCount = dialect.writeTimeSeries(connection) { statement.executeUpdate() }.toLong()
+                    commit(connection)
                     deletedCount
                 }
             } catch (e: Exception) {
                 logger.warning("Error purging old metrics: ${e.message}")
                 try {
-                    db.connection?.rollback()
+                    db.connection?.let { rollback(it) }
                 } catch (rollbackE: Exception) {
                     logger.warning("Error rolling back purge transaction: ${rollbackE.message}")
                 }
@@ -220,23 +257,23 @@ class MetricsStorePostgres(
     override fun storeMetrics(kind: MetricKind, timestamp: Instant, identifier: String, metricsJson: JsonObject): Future<Void> {
         return vertx.executeBlocking<Void>(Callable {
             try {
-                val connection = db.connection ?: throw IllegalStateException("Database connection not available")
+                val connection = connection()
                 val insertSQL = """
                     INSERT INTO metrics ("timestamp", metric_type, identifier, metrics)
                     VALUES (?, ?, ?, ?::jsonb)
-                    ON CONFLICT ("timestamp", metric_type, identifier) DO UPDATE SET metrics = EXCLUDED.metrics
-                """.trimIndent()
+                """.trimIndent() + if (dialect.metricsTimeSeries != null) "" else
+                    "\nON CONFLICT (\"timestamp\", metric_type, identifier) DO UPDATE SET metrics = EXCLUDED.metrics"
                 connection.prepareStatement(insertSQL).use { statement ->
                     statement.setTimestamp(1, Timestamp.from(timestamp))
                     statement.setString(2, kind.toDbString())
-                    statement.setString(3, identifier)
+                    statement.setString(3, tag(identifier))
                     statement.setString(4, metricsJson.encode())
-                    statement.executeUpdate()
+                    dialect.writeTimeSeries(connection) { statement.executeUpdate() }
                 }
-                connection.commit()
+                commit(connection)
             } catch (e: Exception) {
                 logger.warning("Error storing $kind metrics for $identifier: ${e.message}")
-                try { db.connection?.rollback() } catch (rollbackE: Exception) { logger.warning("Rollback failure: ${rollbackE.message}") }
+                try { db.connection?.let { rollback(it) } } catch (rollbackE: Exception) { logger.warning("Rollback failure: ${rollbackE.message}") }
                 throw e
             }
             null
@@ -247,7 +284,7 @@ class MetricsStorePostgres(
         return vertx.executeBlocking<JsonObject>(Callable {
             val (fromTs, toTs) = calculateTimeRange(from, to, lastMinutes)
             if (fromTs == null) throw IllegalArgumentException("Historical query requires time range")
-            val connection = db.connection ?: throw IllegalStateException("Database connection not available")
+            val connection = connection()
             val sql = if (toTs != null) {
                 """
                     SELECT metrics
@@ -268,16 +305,16 @@ class MetricsStorePostgres(
             try {
                 val resultVal = connection.prepareStatement(sql).use { st ->
                     st.setString(1, kind.toDbString())
-                    st.setString(2, identifier)
+                    st.setString(2, tag(identifier))
                     st.setTimestamp(3, Timestamp.from(fromTs))
                     if (toTs != null) st.setTimestamp(4, Timestamp.from(toTs))
                     val rs = st.executeQuery()
                     if (rs.next()) JsonObject(rs.getString("metrics")) else JsonObject()
                 }
-                connection.commit()
+                commit(connection)
                 resultVal
             } catch (e: Exception) {
-                try { connection.rollback() } catch (_: Exception) {}
+                try { rollback(connection) } catch (_: Exception) {}
                 throw e
             }
         })
@@ -287,7 +324,7 @@ class MetricsStorePostgres(
         return vertx.executeBlocking<List<Pair<Instant, JsonObject>>>(Callable {
             val (fromTs, toTs) = calculateTimeRange(from, to, lastMinutes)
             if (fromTs == null) throw IllegalArgumentException("Historical query requires time range")
-            val connection = db.connection ?: throw IllegalStateException("Database connection not available")
+            val connection = connection()
             val sql = if (toTs != null) {
                 """
                     SELECT "timestamp", metrics
@@ -308,7 +345,7 @@ class MetricsStorePostgres(
             try {
                 val resultVal = connection.prepareStatement(sql).use { st ->
                     st.setString(1, kind.toDbString())
-                    st.setString(2, identifier)
+                    st.setString(2, tag(identifier))
                     st.setTimestamp(3, Timestamp.from(fromTs))
                     if (toTs != null) {
                         st.setTimestamp(4, Timestamp.from(toTs))
@@ -325,10 +362,10 @@ class MetricsStorePostgres(
                     }
                     list
                 }
-                connection.commit()
+                commit(connection)
                 resultVal
             } catch (e: Exception) {
-                try { connection.rollback() } catch (_: Exception) {}
+                try { rollback(connection) } catch (_: Exception) {}
                 throw e
             }
         })

@@ -82,7 +82,7 @@ const defaultSQLiteConfig = {
 // Category Mapping for Schema Properties
 const categoryMapping = {
   network: ['TCP', 'WS', 'TCPS', 'WSS', 'NATS'],
-  storage: ['DefaultStoreType', 'SessionStoreType', 'QueueStoreType', 'RetainedStoreType', 'ConfigStoreType', 'SQLite', 'Postgres', 'MongoDB', 'CrateDB', 'ArchiveGroups'],
+  storage: ['DefaultStoreType', 'SessionStoreType', 'QueueStoreType', 'RetainedStoreType', 'ConfigStoreType', 'SQLite', 'Postgres', 'MongoDB', 'CrateDB', 'MonsterDB', 'ArchiveGroups'],
   security: ['UserManagement', 'SSL', 'AllowRootWildcardSubscription'],
   features: ['Features'],
   web_services: ['Dashboard', 'GraphQL', 'HMI'],

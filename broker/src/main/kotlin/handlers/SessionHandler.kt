@@ -115,7 +115,7 @@ open class SessionHandler(
 
     // Whether all nodes write to the same queue. Local stores do not become shared by clustering.
     private val isQueueShared by lazy {
-        Monster.isClustered() && queueStore.getType() in setOf(QueueStoreType.POSTGRES, QueueStoreType.MONGODB)
+        Monster.isClustered() && queueStore.getType() in setOf(QueueStoreType.POSTGRES, QueueStoreType.MONGODB, QueueStoreType.MONSTERDB)
     }
 
     /** For which persistent sessions this node queues a QoS 1/2 message. */

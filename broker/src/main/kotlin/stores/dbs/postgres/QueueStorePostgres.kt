@@ -2,14 +2,12 @@ package at.rocworks.stores.postgres
 
 import at.rocworks.Utils
 import at.rocworks.data.BrokerMessage
-import at.rocworks.stores.DatabaseConnection
 import at.rocworks.stores.DeliveryState
 import at.rocworks.stores.IQueueStoreSync
 import at.rocworks.stores.QueueStoreType
 import io.vertx.core.AbstractVerticle
 import io.vertx.core.Future
 import io.vertx.core.Promise
-import org.postgresql.PGStatement
 import java.sql.*
 
 /**
@@ -27,7 +25,8 @@ class QueueStorePostgres(
     private val username: String,
     private val password: String,
     private val schema: String? = null,
-    private val visibilityTimeoutSeconds: Int = 30
+    private val visibilityTimeoutSeconds: Int = 30,
+    private val dialect: PostgresDialect = PostgresDialect.PostgreSQL
 ): AbstractVerticle(), IQueueStoreSync {
     private val logger = Utils.getLogger(this::class.java)
 
@@ -39,17 +38,17 @@ class QueueStorePostgres(
         // Messages of one client in one statement; fewer are written one by one
         private const val MIN_GROUP = 10
         private const val MAX_GROUP = 1000
-        private const val WRITE_TOO_LARGE = "54000" // SQLSTATE program_limit_exceeded
         // SQLSTATE classes of data that the database does not accept: data exception, integrity constraint violation
-        private val INVALID_DATA = setOf("22", "23")
+        private const val DATA_EXCEPTION = "22"
+        private val INVALID_DATA = setOf(DATA_EXCEPTION, "23")
         // Shorter client ids always fit in the indexes
         private const val LONG_CLIENT_ID = 2000
     }
 
 
-    override fun getType(): QueueStoreType = QueueStoreType.POSTGRES
+    override fun getType(): QueueStoreType = QueueStoreType.valueOf(dialect.storeType)
 
-    private val db = object : DatabaseConnection(logger, url, username, password) {
+    private val db = object : PostgresConnection(logger, url, username, password, dialect) {
         override fun init(connection: Connection): Future<Void> {
             val promise = Promise.promise<Void>()
             try {
@@ -127,7 +126,8 @@ class QueueStorePostgres(
         try {
             val connection = db.connection ?: throw SQLException("No connection")
             val rows = messages.flatMap { (message, clientIds) -> clientIds.map { Pair(message, it) } }
-            try {
+            if (!dialect.hasSavepoints) insertInParts(connection, rows)
+            else try {
                 insertRows(connection, rows)
             } catch (e: SQLException) {
                 if (!isInvalidData(e, rows)) throw e
@@ -166,6 +166,63 @@ class QueueStorePostgres(
             logger.severe("The database does not accept a message for [${message.topicName}], it will be LOST for client [${clientId.take(100)}]: ${e.message}")
             if (e.sqlState == WRITE_TOO_LARGE) invalidClientIds.add(clientId)
         }
+    }
+
+    // Rows of a batch that is not complete, for insertInParts: message uuid and client id, and the connection that has stored them
+    private val storedRows = HashSet<Pair<String, String>>()
+    private var storedBy: Connection? = null
+    private var isConfirmed = true // Whether a second node has them too, if the database needs one
+
+    /**
+     * Without savepoints every part is a transaction of its own. The caller repeats the whole batch after an error, and
+     * the rows that are stored already are left out then.
+     */
+    private fun insertInParts(connection: Connection, rows: List<Pair<BrokerMessage, String>>) {
+        if (storedBy !== connection) { // It can be another node, and the rows can be missing there
+            storedRows.clear()
+            isConfirmed = true
+            storedBy = connection
+        }
+        insertPart(connection, if (storedRows.isEmpty()) rows else rows.filter { (message, clientId) -> Pair(message.messageUuid, clientId) !in storedRows })
+        if (!isConfirmed) confirmRows(connection)
+        storedRows.clear()
+    }
+
+    /** Halves the rows if they are too many for one commit, or to find those that the database does not accept. */
+    private fun insertPart(connection: Connection, rows: List<Pair<BrokerMessage, String>>) {
+        if (rows.isEmpty()) return
+        try {
+            dialect.transaction(connection) {
+                insertRows(connection, rows)
+                isConfirmed = dialect.commit(connection, logger)
+            }
+            rows.mapTo(storedRows) { (message, clientId) -> Pair(message.messageUuid, clientId) }
+        } catch (e: SQLException) {
+            val isTooLarge = dialect.isTooLarge(e)
+            // No rule of the table depends on the data, so other than in PostgreSQL class 23 is not a reason to lose a message
+            if (!isTooLarge && e.sqlState?.startsWith(DATA_EXCEPTION) != true) throw e
+            if (rows.size > 1) return rows.chunked((rows.size + 1) / 2).forEach { insertPart(connection, it) }
+            val (message, clientId) = rows[0]
+            if (isTooLarge && rowSize(message, clientId) < dialect.maxRowBytes) throw e
+            logger.severe("The database does not accept a message for [${message.topicName.take(200)}] with ${message.payload.size} bytes, it will be LOST for client [${clientId.take(100)}]: ${e.message}")
+        }
+    }
+
+    private fun rowSize(message: BrokerMessage, clientId: String): Int {
+        val texts = listOfNotNull(
+            message.topicName, clientId, message.clientId, message.responseTopic, message.contentType,
+            message.userProperties?.let { BrokerMessage.userPropertiesToJson(it) }
+        )
+        return message.payload.size + (message.correlationData?.size ?: 0) + texts.sumOf { it.toByteArray().size }
+    }
+
+    /** The next commit succeeds only if both nodes have everything before it, so this change without an effect is enough. */
+    private fun confirmRows(connection: Connection) {
+        dialect.transaction(connection) {
+            connection.prepareStatement("UPDATE $tableName SET read_ct = read_ct WHERE msg_id = (SELECT MAX(msg_id) FROM $tableName)").use { it.executeUpdate() }
+            if (!dialect.commit(connection, logger)) throw SQLException("The second node of the database has not confirmed the messages")
+        }
+        isConfirmed = true
     }
 
     private fun insertRows(connection: Connection, rows: List<Pair<BrokerMessage, String>>) {
@@ -229,13 +286,12 @@ class QueueStorePostgres(
             db.connection?.let { connection ->
                 connection.prepareStatement(sql).use { ps ->
                     ps.setString(1, clientId)
-                    val rs = ps.executeQuery()
+                    val rs = dialect.whenNotBusy(connection) { ps.executeQuery().also { connection.commit() } }
                     while (rs.next()) {
                         val continueProcessing = callback(resultSetToBrokerMessage(rs))
                         if (!continueProcessing) break
                     }
                 }
-                connection.commit()
             }
         } catch (e: SQLException) {
             logger.warning("Error dequeuing messages [${e.message}] [${Utils.getCurrentFunctionName()}]")
@@ -252,7 +308,7 @@ class QueueStorePostgres(
         val (large, small) = messages.distinct().groupBy({ it.first }, { it.second }).entries
             .partition { it.value.size >= MIN_GROUP }
         try {
-            db.connection?.let { connection ->
+            db.connection?.let { connection -> dialect.transaction(connection) {
                 if (small.isNotEmpty()) {
                     val sql = "DELETE FROM $tableName WHERE client_id = ? AND message_uuid = ?"
                     connection.prepareStatement(sql).use { ps ->
@@ -279,7 +335,7 @@ class QueueStorePostgres(
                     }
                 }
                 connection.commit()
-            }
+            } }
         } catch (e: SQLException) {
             try { db.connection?.rollback() } catch (_: SQLException) {}
             logger.warning("Error removing messages [${e.message}] [${Utils.getCurrentFunctionName()}]")
@@ -307,7 +363,7 @@ class QueueStorePostgres(
             LIMIT ?
         """.trimIndent()
         return try {
-            db.connection?.let { connection ->
+            db.connection?.let { connection -> dialect.whenNotBusy(connection) {
                 val resultVal = connection.prepareStatement(sql).use { ps ->
                     ps.setString(1, clientId)
                     ps.setInt(2, limit)
@@ -320,36 +376,11 @@ class QueueStorePostgres(
                 }
                 connection.commit()
                 resultVal
-            } ?: emptyList()
+            } } ?: emptyList()
         } catch (e: SQLException) {
             logger.warning("Error fetching pending messages [${e.message}] [${Utils.getCurrentFunctionName()}]")
             try { db.connection?.rollback() } catch (_: Exception) {}
             emptyList()
-        }
-    }
-
-    /**
-     * Run a write that selects its rows with a last parameter LIMIT until there are none left.
-     * PostgreSQL has no limit for one write, but MonsterDB accepts 16 MiB and 100,000 rows per
-     * commit, and an update counts with the whole row. Commits each part.
-     */
-    private fun writeInParts(connection: Connection, sql: String, clientId: String) {
-        var limit = 20_000
-        while (true) {
-            try {
-                val count = connection.prepareStatement(sql).use { ps ->
-                    planForEachExecution(ps)
-                    ps.setString(1, clientId)
-                    ps.setInt(2, limit)
-                    ps.executeUpdate()
-                }
-                connection.commit()
-                if (count < limit) return
-            } catch (e: SQLException) {
-                if (e.sqlState != WRITE_TOO_LARGE || limit == 1) throw e
-                connection.rollback()
-                limit = (limit + 3) / 4
-            }
         }
     }
 
@@ -374,8 +405,9 @@ class QueueStorePostgres(
             UPDATE $tableName SET vt = clock_timestamp() + make_interval(secs => ?), read_ct = read_ct + 1
             WHERE msg_id = ANY (?)
         """.trimIndent()
+        var fetched = 0
         return try {
-            db.connection?.let { connection ->
+            db.connection?.let { connection -> dialect.transaction(connection) {
                 val messages = mutableListOf<BrokerMessage>()
                 val msgIds = mutableListOf<Long>()
 
@@ -393,6 +425,7 @@ class QueueStorePostgres(
                     }
                 }
 
+                fetched = msgIds.size
                 if (msgIds.isNotEmpty()) {
                     connection.prepareStatement(lockSql).use { ps ->
                         planForEachExecution(ps)
@@ -402,11 +435,13 @@ class QueueStorePostgres(
                     }
                 }
 
-                connection.commit()
+                dialect.commit(connection, logger)
                 messages
-            } ?: emptyList()
+            } } ?: emptyList()
         } catch (e: SQLException) {
             try { db.connection?.rollback() } catch (_: SQLException) {}
+            // The lock counts with the whole message, and the last one can have any size
+            if (dialect.isTooLarge(e) && fetched > 1) return fetchAndLockPendingMessages(clientId, fetched / 2)
             logger.warning("Error in atomic fetch-and-lock [${e.message}] [${Utils.getCurrentFunctionName()}]")
             emptyList()
         }
@@ -419,7 +454,7 @@ class QueueStorePostgres(
     override fun markMessageInFlight(clientId: String, messageUuid: String) {
         val sql = "UPDATE $tableName SET vt = now() + make_interval(secs => ?), read_ct = read_ct + 1 WHERE client_id = ? AND message_uuid = ? AND vt <= now()"
         try {
-            db.connection?.let { connection ->
+            db.connection?.let { connection -> dialect.transaction(connection) {
                 connection.prepareStatement(sql).use { ps ->
                     ps.setInt(1, visibilityTimeoutSeconds)
                     ps.setString(2, clientId)
@@ -427,7 +462,7 @@ class QueueStorePostgres(
                     ps.executeUpdate()
                 }
                 connection.commit()
-            }
+            } }
         } catch (e: SQLException) {
             try { db.connection?.rollback() } catch (_: SQLException) {}
             logger.warning("Error marking message in-flight [${e.message}] [${Utils.getCurrentFunctionName()}]")
@@ -438,7 +473,7 @@ class QueueStorePostgres(
         if (messageUuids.isEmpty()) return
         val sql = "UPDATE $tableName SET vt = now() + make_interval(secs => ?), read_ct = read_ct + 1 WHERE client_id = ? AND message_uuid = ANY (?) AND vt <= now()"
         try {
-            db.connection?.let { connection ->
+            db.connection?.let { connection -> dialect.transaction(connection) {
                 connection.prepareStatement(sql).use { ps ->
                     ps.setInt(1, visibilityTimeoutSeconds)
                     ps.setString(2, clientId)
@@ -446,7 +481,7 @@ class QueueStorePostgres(
                     ps.executeUpdate()
                 }
                 connection.commit()
-            }
+            } }
         } catch (e: SQLException) {
             try { db.connection?.rollback() } catch (_: SQLException) {}
             logger.warning("Error marking messages in-flight [${e.message}] [${Utils.getCurrentFunctionName()}]")
@@ -460,14 +495,14 @@ class QueueStorePostgres(
     override fun markMessageDelivered(clientId: String, messageUuid: String) {
         val sql = "DELETE FROM $tableName WHERE client_id = ? AND message_uuid = ?"
         try {
-            db.connection?.let { connection ->
+            db.connection?.let { connection -> dialect.transaction(connection) {
                 connection.prepareStatement(sql).use { ps ->
                     ps.setString(1, clientId)
                     ps.setString(2, messageUuid)
                     ps.executeUpdate()
                 }
                 connection.commit()
-            }
+            } }
         } catch (e: SQLException) {
             try { db.connection?.rollback() } catch (_: SQLException) {}
             logger.warning("Error deleting delivered message [${e.message}] [${Utils.getCurrentFunctionName()}]")
@@ -494,7 +529,7 @@ class QueueStorePostgres(
             .flatMap { it.chunked(MAX_GROUP) }
             .partition { it.size >= MIN_GROUP }
         val sql = "UPDATE $tableName SET packet_id = ?, stage = ? WHERE client_id = ? AND message_uuid = ?"
-        try {
+        try { dialect.transaction(connection) {
             if (small.isNotEmpty()) connection.prepareStatement(sql).use { ps ->
                 small.flatten().forEach { state ->
                     ps.setInt(1, state.packetId)
@@ -507,20 +542,11 @@ class QueueStorePostgres(
             }
             large.forEach { updateGroup(connection, it) }
             connection.commit()
-        } catch (e: SQLException) {
+        } } catch (e: SQLException) {
             if (e.sqlState != WRITE_TOO_LARGE || states.size == 1) throw e
             connection.rollback()
             states.chunked((states.size + 1) / 2).forEach { writeDeliveryStates(connection, it) }
         }
-    }
-
-    /**
-     * The plan that PostgreSQL keeps for a prepared statement can be from when the queue was short or empty. In a
-     * long queue it then compares every message of the client with a whole list, or reads the whole table. That
-     * takes milliseconds for each fetch and seconds for a deletion, and all other reads and writes wait.
-     */
-    private fun planForEachExecution(statement: PreparedStatement) {
-        statement.unwrap(PGStatement::class.java).prepareThreshold = 0
     }
 
     /** Writes the states of one client that have the same stage. */
@@ -550,7 +576,7 @@ class QueueStorePostgres(
         val sql = "UPDATE $tableName SET vt = now(), read_ct = 0 WHERE msg_id IN " +
             "(SELECT msg_id FROM $tableName WHERE client_id = ? AND vt > now() LIMIT ?)"
         try {
-            db.connection?.let { connection -> writeInParts(connection, sql, clientId) }
+            db.connection?.let { connection -> writeInParts(connection, dialect, sql, clientId) }
         } catch (e: SQLException) {
             try { db.connection?.rollback() } catch (_: SQLException) {}
             logger.warning("Error resetting in-flight messages [${e.message}] [${Utils.getCurrentFunctionName()}]")
@@ -571,19 +597,36 @@ class QueueStorePostgres(
               AND ((EXTRACT(EPOCH FROM now()) * 1000 - creation_time) / 1000) >= message_expiry_interval
         """.trimIndent()
         return try {
-            db.connection?.let { connection ->
+            db.connection?.let { connection -> dialect.transaction(connection) {
                 connection.prepareStatement(sql).use { ps ->
                     val count = ps.executeUpdate()
                     connection.commit()
                     if (count > 0) logger.fine { "Purged $count expired messages" }
                     count
                 }
-            } ?: 0
+            } } ?: 0
         } catch (e: SQLException) {
             try { db.connection?.rollback() } catch (_: SQLException) {}
+            if (dialect.isTooLarge(e)) return purgeExpiredInParts()
             logger.warning("Error purging expired messages [${e.message}] [${Utils.getCurrentFunctionName()}]")
             0
         }
+    }
+
+    private fun purgeExpiredInParts(): Int = try {
+        db.connection?.let {
+            writeInParts(it, dialect, """
+                DELETE FROM $tableName WHERE msg_id IN (
+                    SELECT msg_id FROM $tableName
+                    WHERE message_expiry_interval IS NOT NULL
+                      AND ((EXTRACT(EPOCH FROM now()) * 1000 - creation_time) / 1000) >= message_expiry_interval
+                    LIMIT ?)
+            """.trimIndent())
+        } ?: 0
+    } catch (e: SQLException) {
+        try { db.connection?.rollback() } catch (_: SQLException) {}
+        logger.warning("Error purging expired messages [${e.message}] [${Utils.getCurrentFunctionName()}]")
+        0
     }
 
     override fun purgeQueuedMessages() {
@@ -598,7 +641,7 @@ class QueueStorePostgres(
         val sql = "DELETE FROM $tableName WHERE msg_id IN " +
             "(SELECT msg_id FROM $tableName WHERE client_id = ? LIMIT ?)"
         try {
-            db.connection?.let { connection -> writeInParts(connection, sql, clientId) }
+            db.connection?.let { connection -> writeInParts(connection, dialect, sql, clientId) }
         } catch (e: SQLException) {
             try { db.connection?.rollback() } catch (_: SQLException) {}
             logger.warning("Error deleting client messages [${e.message}] [${Utils.getCurrentFunctionName()}]")
@@ -612,7 +655,7 @@ class QueueStorePostgres(
     override fun countQueuedMessages(): Long {
         val sql = "SELECT COUNT(*) FROM $tableName"
         return try {
-            DriverManager.getConnection(url, username, password).use { connection ->
+            DriverManager.getConnection(dialect.connectionUrl(url), username, password).use { connection ->
                 connection.prepareStatement(sql).use { ps ->
                     ps.executeQuery().use { rs ->
                         if (rs.next()) rs.getLong(1) else 0L
@@ -628,7 +671,7 @@ class QueueStorePostgres(
     override fun countQueuedMessagesForClient(clientId: String): Long {
         val sql = "SELECT COUNT(*) FROM $tableName WHERE client_id = ? AND vt <= now()"
         return try {
-            DriverManager.getConnection(url, username, password).use { connection ->
+            DriverManager.getConnection(dialect.connectionUrl(url), username, password).use { connection ->
                 connection.prepareStatement(sql).use { ps ->
                     ps.setString(1, clientId)
                     ps.executeQuery().use { rs ->

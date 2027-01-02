@@ -15,6 +15,7 @@ import at.rocworks.queue.MessageQueueMemory
 import at.rocworks.queue.MessageQueueNone
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -38,22 +39,24 @@ class MessageHandler(
     fun getRetainedQueueDropped(): Long = retainedQueueDropped.get()
     fun getRetainedStore(): IMessageStore = retainedStore
 
-    private val archiveQueues = mutableMapOf<String, IMessageQueue>()
-    private val archiveWriterThreadsStop = mutableMapOf<String, AtomicBoolean>()
+    // Concurrent maps, because groups are registered while other threads publish messages
+    private val archiveQueues = ConcurrentHashMap<String, IMessageQueue>()
+    private val archiveWriterThreadsStop = ConcurrentHashMap<String, AtomicBoolean>()
 
     // Runtime list of active archive groups (includes both startup and dynamically added ones)
-    private val activeArchiveGroups = mutableMapOf<String, ArchiveGroup>()
+    private val activeArchiveGroups = ConcurrentHashMap<String, ArchiveGroup>()
 
     // Metrics tracking: messages written per archive group
-    private val archiveWriteCounters = mutableMapOf<String, AtomicLong>()
-    private val archiveWriteCountersSnapshot = mutableMapOf<String, Long>()
-    private val archiveTimestampSnapshot = mutableMapOf<String, Long>()
+    private val archiveWriteCounters = ConcurrentHashMap<String, AtomicLong>()
+    private val archiveWriteCountersSnapshot = ConcurrentHashMap<String, Long>()
+    private val archiveTimestampSnapshot = ConcurrentHashMap<String, Long>()
 
     // Buffer size averaging
-    private val archiveBufferSizeAccumulator = mutableMapOf<String, AtomicLong>()
-    private val archiveBufferSampleCount = mutableMapOf<String, AtomicLong>()
+    private val archiveBufferSizeAccumulator = ConcurrentHashMap<String, AtomicLong>()
+    private val archiveBufferSampleCount = ConcurrentHashMap<String, AtomicLong>()
 
     private val maxWriteBlockSize = 4000 // TODO: configurable
+    private val maxArchiveStartTimeMs = 10_000L
 
 
     override fun start() {
@@ -145,9 +148,6 @@ class MessageHandler(
     fun registerArchiveGroup(archiveGroup: ArchiveGroup) {
         logger.info("Registering archive group [${archiveGroup.name}] with MessageHandler (QueueType: ${archiveGroup.queueType})")
 
-        // Add to active groups
-        activeArchiveGroups[archiveGroup.name] = archiveGroup
-
         // Initialize metrics counters
         archiveWriteCounters[archiveGroup.name] = AtomicLong(0)
         archiveWriteCountersSnapshot[archiveGroup.name] = 0L
@@ -157,8 +157,8 @@ class MessageHandler(
         archiveBufferSizeAccumulator[archiveGroup.name] = AtomicLong(0)
         archiveBufferSampleCount[archiveGroup.name] = AtomicLong(0)
 
-        // Create queue and writer thread only if this archive group has an active archiveStore and is not archiveReadOnly
-        if (archiveGroup.archiveStore != null && !archiveGroup.archiveReadOnly) {
+        // Create queue and writer thread only if this archive group has an archive and is not archiveReadOnly
+        if (archiveGroup.hasArchive && !archiveGroup.archiveReadOnly) {
             val queue: IMessageQueue = when (archiveGroup.queueType) {
                 "DISK" -> MessageQueueDisk(
                     queueName = "archive",
@@ -190,6 +190,9 @@ class MessageHandler(
             // Start writer thread for this archive group
             archiveGroupWriterThread("AG-${archiveGroup.name}", archiveGroup, queue, stopFlag)
         }
+
+        // Add to active groups, as last step because it gets messages from now on
+        activeArchiveGroups[archiveGroup.name] = archiveGroup
 
         // Register event bus handlers for this archive group (for dynamically added groups)
         if (vertx != null) {
@@ -279,6 +282,13 @@ class MessageHandler(
         logger.fine("Start [$threadName] thread [${Utils.getCurrentFunctionName()}]")
         var lastErrorLog = 0L
 
+        // The first messages wait in the queue until the archive is ready. Only for a limited time, because
+        // without Store-and-Forward an unreachable database must not fill the queue.
+        val startDeadline = System.currentTimeMillis() + maxArchiveStartTimeMs
+        while (!stopFlag.get() && !archiveGroup.isArchiveReady && System.currentTimeMillis() < startDeadline) {
+            Thread.sleep(50)
+        }
+
         while (!stopFlag.get()) {
             try {
                 val polledMessages = mutableListOf<BrokerMessage>()
@@ -288,7 +298,7 @@ class MessageHandler(
 
                 if (blockSize > 0 && polledMessages.isNotEmpty()) {
                     try {
-                        archiveGroup.archiveStore?.addHistory(polledMessages)
+                        archiveGroup.writeToArchive(polledMessages)
                         queue.pollCommit()
                         archiveWriteCounters[archiveGroup.name]?.addAndGet(polledMessages.size.toLong())
                     } catch (e: Exception) {
@@ -383,7 +393,7 @@ class MessageHandler(
                         }
                     }
 
-                    if (!archiveGroup.archiveReadOnly && archiveGroup.archiveStore != null) {
+                    if (!archiveGroup.archiveReadOnly) {
                         val queue = archiveQueues[archiveGroup.name]
                         if (queue != null) {
                             try {

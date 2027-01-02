@@ -7,7 +7,7 @@ description: >
   Kafka/NATS integration, or any operational/DevOps task related to MonsterMQ. Also trigger when
   the user asks about config.yaml structure, environment variables, command-line arguments,
   or troubleshooting broker startup issues.
-  Trigger on "config.yaml", "Docker", "deploy", "cluster", "PostgreSQL setup", "MongoDB setup",
+  Trigger on "config.yaml", "Docker", "deploy", "cluster", "PostgreSQL setup", "MongoDB setup", "MonsterDB setup",
   "Kafka", "TLS", "certificate", "archive group", "storage backend", "feature flags", "queue store",
   or "how to configure".
 ---
@@ -56,11 +56,11 @@ KafkaServer:
   Port: 9092
 
 # Storage backend defaults
-DefaultStoreType: POSTGRES | MONGODB | SQLITE # Global default for store types if not overridden
-SessionStoreType: POSTGRES | MONGODB | SQLITE | MEMORY
-RetainedStoreType: MEMORY | HAZELCAST | POSTGRES | CRATEDB | MONGODB | SQLITE
+DefaultStoreType: POSTGRES | MONSTERDB | MONGODB | SQLITE # Global default for store types if not overridden
+SessionStoreType: POSTGRES | MONSTERDB | MONGODB | SQLITE | MEMORY
+RetainedStoreType: MEMORY | HAZELCAST | POSTGRES | MONSTERDB | CRATEDB | MONGODB | SQLITE
 LastValueStoreType: MEMORY | HAZELCAST | POSTGRES | CRATEDB
-QueueStoreType: POSTGRES | MONGODB | SQLITE    # Defaults to DefaultStoreType or persistent SessionStoreType. V2 single-table design.
+QueueStoreType: POSTGRES | MONSTERDB | MONGODB | SQLITE    # Defaults to DefaultStoreType or persistent SessionStoreType. V2 single-table design.
 
 # Zenoh Broker Federation (Optional)
 Zenoh:
@@ -105,6 +105,11 @@ CrateDB:
   Url: "jdbc:postgresql://localhost:5433/monster"
   User: "crate"
   Password: ""
+
+MonsterDB:                    # 0.7.0 or newer. Required if a store type is MONSTERDB, else the broker stops
+  Url: "jdbc:postgresql://localhost:8087/monstermq" # Both nodes of a pair: //node1:8087,node2:8087/monstermq
+  User: "monstermq"
+  Pass: "secret"              # No Schema: MonsterDB has none. Use a database per broker or cluster.
 
 MongoDB:
   ConnectionString: "mongodb://system:manager@localhost:27017"
@@ -247,10 +252,12 @@ volumes:
 | Document-Oriented | MongoDB | MongoDB (V2) | MongoDB | MongoDB |
 | Lightweight / Embedded | SQLite | SQLite (V2) | Memory / SQLite | SQLite |
 | High-Throughput Stream | PostgreSQL | PostgreSQL | Memory | Kafka |
-| Multi-Node Cluster | PostgreSQL / MongoDB | PostgreSQL / MongoDB | Hazelcast | PostgreSQL / CrateDB |
+| Histories larger than the memory | SQLite / PostgreSQL / MonsterDB | SQLite / PostgreSQL / MonsterDB | PostgreSQL / MonsterDB | MonsterDB |
+| Multi-Node Cluster | PostgreSQL / MonsterDB / MongoDB | PostgreSQL / MonsterDB / MongoDB | Hazelcast | PostgreSQL / MonsterDB / CrateDB |
 
 - **Queue Store V2**: Uses a PGMQ-inspired single-table design with visibility timeout for high throughput.
 - **CrateDB**: Best for time-series message archives, but not supported for Session/Queue stores due to eventual consistency.
+- **MonsterDB** (`MONSTERDB`): Available for every store. Histories and metrics are time series, all other stores are tables that keep their keys in memory. `Metrics.StoreType: MONSTERDB` also works next to other broker stores. Not supported by MonsterMQ Edge: do not save such archive groups there, and delete them and their connections before going back to an older broker. Limits: [databases](../../../doc/databases.md#monsterdb).
 - **SQLite**: Not supported in multi-node clustered setups.
 
 ---

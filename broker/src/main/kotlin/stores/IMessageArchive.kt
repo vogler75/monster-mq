@@ -15,6 +15,7 @@ enum class MessageArchiveType {
     QUESTDB,
     MONGODB,
     SQLITE,
+    MONSTERDB,
     WINCCOA
 }
 

@@ -18,18 +18,18 @@ On a fresh database-backed configuration, the broker provisions `Default` with `
 
 ## Core persistence choices
 
-Set `DefaultStoreType` to `SQLITE`, `POSTGRES` or `MONGODB`. Omit a store override to inherit. The runtime treats explicit enum strings literally, so avoid the schema placeholder `DEFAULT`. With no override or default, sessions, retained and configuration use SQLite. The queue also considers an explicitly configured persistent session backend before falling back to SQLite.
+Set `DefaultStoreType` to `SQLITE`, `POSTGRES`, `MONSTERDB` or `MONGODB`. Omit a store override to inherit. The runtime treats explicit enum strings literally, so avoid the schema placeholder `DEFAULT`. With no override or default, sessions, retained and configuration use SQLite. The queue also considers an explicitly configured persistent session backend before falling back to SQLite.
 
 | Store | Core choices and operational consequences |
 |---|---|
-| Sessions | SQLite, PostgreSQL, MongoDB or `MEMORY`. Memory uses volatile SQLite. |
-| Queue | SQLite, PostgreSQL, MongoDB or `MEMORY`. Set `QueueVisibilityTimeoutSeconds` and `MaxQueuedMessagesPerClient` separately from per-socket queues. |
+| Sessions | SQLite, PostgreSQL, MonsterDB, MongoDB or `MEMORY`. Memory uses volatile SQLite. |
+| Queue | SQLite, PostgreSQL, MonsterDB, MongoDB or `MEMORY`. Set `QueueVisibilityTimeoutSeconds` and `MaxQueuedMessagesPerClient` separately from per-socket queues. |
 | Retained and last values | Common persistent stores, `MEMORY`, distributed `HAZELCAST` or CrateDB where supported. `NONE` disables a group's last values. |
-| Configuration | SQLite, PostgreSQL or MongoDB. `NONE` skips normal archive group initialization. |
-| History | `SQLITE`, `POSTGRES`, `MONGODB`, `CRATEDB` or `QUESTDB` with a suitable connection. `NONE` omits historical writes. |
-| Metrics | Persistent selection must match the broker store. `MEMORY` and `NONE` are alternatives. |
+| Configuration | SQLite, PostgreSQL, MonsterDB or MongoDB. `NONE` skips normal archive group initialization. |
+| History | `SQLITE`, `POSTGRES`, `MONGODB`, `CRATEDB`, `QUESTDB` or `MONSTERDB` with a suitable connection. `NONE` omits historical writes. |
+| Metrics | Persistent selection must match the broker store. `MONSTERDB`, `MEMORY` and `NONE` are alternatives. |
 
-`SQLite.Path` is a directory containing `monstermq.db` and potentially additional database files. Preserve the whole directory and use a consistent backup procedure when WAL is active. PostgreSQL uses a JDBC URL. For a database called `plant` the URL is `jdbc:postgresql://db.example.org:5432/plant`. Supply `Postgres.User` and `Postgres.Pass` privately. `Postgres.Schema` selects the schema. MongoDB uses `MongoDB.Url` and `MongoDB.Database`. For a memory last-value store specify a record count such as `50k` for last-value retention. Time-based retention on persistent stores supports units such as `s`, `m`, `h`, `d` and `w`. Use a named database connection for archive backends with separate credentials or lifecycles.
+`SQLite.Path` is a directory containing `monstermq.db` and potentially additional database files. Preserve the whole directory and use a consistent backup procedure when WAL is active. PostgreSQL uses a JDBC URL. For a database called `plant` the URL is `jdbc:postgresql://db.example.org:5432/plant`. Supply `Postgres.User` and `Postgres.Pass` privately. `Postgres.Schema` selects the schema. MonsterDB has the same settings in the section `MonsterDB`, but no schemas. Read [MonsterDB](../databases.md#monsterdb) before you select it, above all if MonsterMQ Edge uses the same configuration database. MongoDB uses `MongoDB.Url` and `MongoDB.Database`. For a memory last-value store specify a record count such as `50k` for last-value retention. Time-based retention on persistent stores supports units such as `s`, `m`, `h`, `d` and `w`. Use a named database connection for archive backends with separate credentials or lifecycles.
 
 ## Create and query a historical archive
 

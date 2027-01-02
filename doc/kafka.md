@@ -160,7 +160,7 @@ Behavior & Semantics:
 - messagesOut: Rate (messages/sec) successfully republished to MQTT after payload transformation and topic mapping.
 - Rates are floating point values rounded to two decimals in GraphQL responses (`round2` in resolver).
 - Sampling cadence equals the internal metrics collection interval plus Kafka consumer poll granularity.
-- Persistence: If a metrics store (PostgreSQL / CrateDB / MongoDB / SQLite) is configured, periodic samples are persisted and exposed via `metricsHistory`.
+- Persistence: If a metrics store (PostgreSQL / MonsterDB / CrateDB / MongoDB / SQLite) is configured, periodic samples are persisted and exposed via `metricsHistory`.
 - Live Fallback: When the metrics store is disabled or contains no sample yet for the client, the resolver queries the live Vert.x event bus address (`KafkaBridge.connectorMetrics(<clientName>)`) and returns a synthetic single-sample list. This enables immediate UI feedback after client creation.
 - Zeroes: A result of 0.0 for both fields can mean idle client, startup (no data yet), or an error retrieving live metrics (check broker log at `FINE` level for hints).
 - History Limits: `metricsHistory` applies optional time slicing (`from`, `to`, `lastMinutes`). When absent, all stored samples for the client are returned (may be large; paginate client-side).
@@ -214,7 +214,7 @@ Protocol behaviour (identical to the MonsterMQ Edge Kafka server):
 - SASL: only PLAIN (error 33 otherwise). SaslHandshake v0 expects raw PLAIN
   tokens, v1 expects SaslAuthenticate requests; a failed authentication returns
   58 and closes the connection.
-- Store types `SQLITE`, `POSTGRES`/`POSTGRESQL` and `MONGODB` are case-insensitive.
+- Store types `SQLITE`, `POSTGRES`/`POSTGRESQL`, `MONSTERDB` and `MONGODB` are case-insensitive. A saved database connection with the same name comes first.
 
 ## Troubleshooting
 

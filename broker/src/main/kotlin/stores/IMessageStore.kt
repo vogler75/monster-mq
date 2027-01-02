@@ -12,6 +12,7 @@ enum class MessageStoreType {
     CRATEDB,
     MONGODB,
     SQLITE,
+    MONSTERDB,
     WINCCOA
 }
 

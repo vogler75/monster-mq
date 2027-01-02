@@ -4,7 +4,6 @@ import at.rocworks.Const
 import at.rocworks.Utils
 import at.rocworks.handlers.ArchiveGroup
 import at.rocworks.stores.ArchiveGroupConfig
-import at.rocworks.stores.DatabaseConnection
 import at.rocworks.stores.DatabaseConnectionConfig
 import at.rocworks.stores.DatabaseConnectionType
 import at.rocworks.stores.IArchiveConfigStore
@@ -22,7 +21,8 @@ class ArchiveConfigStorePostgres(
     private val url: String,
     private val username: String,
     private val password: String,
-    private val schema: String? = null
+    private val schema: String? = null,
+    private val dialect: PostgresDialect = PostgresDialect.PostgreSQL
 ): AbstractVerticle(), IArchiveConfigStore {
     private val logger = Utils.getLogger(this::class.java)
 
@@ -30,9 +30,9 @@ class ArchiveConfigStorePostgres(
     private val connectionTableName = "databaseconnections"
 
 
-    override fun getType(): String = "POSTGRES"
+    override fun getType(): String = dialect.storeType
 
-    private val db = object : DatabaseConnection(logger, url, username, password) {
+    private val db = object : PostgresConnection(logger, url, username, password, dialect) {
         override fun init(connection: Connection): Future<Void> {
             val promise = Promise.promise<Void>()
             try {
@@ -323,7 +323,7 @@ class ArchiveConfigStorePostgres(
             """.trimIndent()
 
             try {
-                db.connection?.let { connection ->
+                db.connection?.let { connection -> dialect.transaction(connection) {
                     connection.prepareStatement(sql).use { preparedStatement ->
                         val topicFilterJson = JsonArray(archiveGroup.topicFilter).encode()
 
@@ -355,7 +355,7 @@ class ArchiveConfigStorePostgres(
                         connection.commit()
                         rowsAffected > 0
                     }
-                } ?: run {
+                } } ?: run {
                     logger.severe("Saving archive group not possible without database connection! [${Utils.getCurrentFunctionName()}]")
                     false
                 }
@@ -451,7 +451,7 @@ class ArchiveConfigStorePostgres(
                     updated_at = CURRENT_TIMESTAMP
             """.trimIndent()
             try {
-                db.connection?.prepareStatement(sql)?.use { statement ->
+                db.connection?.let { database -> dialect.transaction(database) { database.prepareStatement(sql).use { statement ->
                     statement.setString(1, connection.name)
                     statement.setString(2, connection.type.name)
                     statement.setString(3, connection.url)
@@ -460,9 +460,9 @@ class ArchiveConfigStorePostgres(
                     statement.setString(6, connection.database)
                     statement.setString(7, connection.schema)
                     val rowsAffected = statement.executeUpdate()
-                    db.connection?.commit()
+                    database.commit()
                     rowsAffected > 0
-                } ?: false
+                } } } ?: false
             } catch (e: SQLException) {
                 logger.warning("Error saving database connection '${connection.name}': ${e.message}")
                 try { db.connection?.rollback() } catch (_: Exception) {}
@@ -478,12 +478,12 @@ class ArchiveConfigStorePostgres(
         val promise = Promise.promise<Boolean>()
         vertx.executeBlocking(Callable {
             try {
-                db.connection?.prepareStatement("DELETE FROM $connectionTableName WHERE name = ?")?.use { statement ->
+                db.connection?.let { database -> dialect.transaction(database) { database.prepareStatement("DELETE FROM $connectionTableName WHERE name = ?").use { statement ->
                     statement.setString(1, name)
                     val rowsAffected = statement.executeUpdate()
-                    db.connection?.commit()
+                    database.commit()
                     rowsAffected > 0
-                } ?: false
+                } } } ?: false
             } catch (e: SQLException) {
                 logger.warning("Error deleting database connection '$name': ${e.message}")
                 try { db.connection?.rollback() } catch (_: Exception) {}
@@ -516,14 +516,14 @@ class ArchiveConfigStorePostgres(
             val sql = "DELETE FROM $configTableName WHERE name = ?"
 
             try {
-                db.connection?.let { connection ->
+                db.connection?.let { connection -> dialect.transaction(connection) {
                     connection.prepareStatement(sql).use { preparedStatement ->
                         preparedStatement.setString(1, name)
                         val rowsAffected = preparedStatement.executeUpdate()
                         connection.commit()
                         rowsAffected > 0
                     }
-                } ?: run {
+                } } ?: run {
                     logger.severe("Deleting archive group not possible without database connection! [${Utils.getCurrentFunctionName()}]")
                     false
                 }

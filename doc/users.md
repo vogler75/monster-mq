@@ -1,6 +1,6 @@
 # User Management
 
-MonsterMQ stores users and ACL rules in PostgreSQL, SQLite, CrateDB, or MongoDB.
+MonsterMQ stores users and ACL rules in PostgreSQL, MonsterDB, SQLite, CrateDB, or MongoDB.
 Use this guide for account administration and [ACL rules](acl.md) for topic
 permissions. User management is disabled in the starter configuration.
 
@@ -23,7 +23,7 @@ GraphQL:
 ```
 
 Database connection settings belong in the top-level `Postgres`, `CrateDB`,
-`MongoDB`, or `SQLite` block, not inside `UserManagement`. When its `StoreType` is
+`MonsterDB`, `MongoDB`, or `SQLite` block, not inside `UserManagement`. When its `StoreType` is
 omitted, user storage follows `StoreType`, then `DefaultStoreType`, then `SQLITE`.
 See [Databases](databases.md).
 

@@ -9,6 +9,7 @@ import at.rocworks.stores.MessageArchiveType
 import at.rocworks.stores.PayloadDecoder
 import at.rocworks.stores.PayloadFormat
 import io.questdb.client.QuestDB
+import io.questdb.client.cutlass.line.LineSenderException
 import io.vertx.core.AbstractVerticle
 import io.vertx.core.Future
 import io.vertx.core.Promise
@@ -138,13 +139,23 @@ class MessageArchiveQuestDB(
                 sender.close()
             }
         } catch (e: Exception) {
+            if (isTooLarge(e)) {
+                // Only the message that is too large is dropped. The others can be written again, the table has unique keys.
+                if (messages.size > 1) messages.chunked((messages.size + 1) / 2).forEach(::addHistory)
+                else logger.warning("Message for topic [${messages[0].topicName.take(200)}] with ${messages[0].payload.size} bytes is not stored: ${e.message}")
+                return
+            }
             val now = (System.currentTimeMillis() / 1000).toInt()
             if (now > lastAddHistoryError + 5) {
                 logger.warning("Error writing batch to QuestDB archive [$name]: ${e.message}")
                 lastAddHistoryError = now
             }
+            throw e
         }
     }
+
+    /** The client has no error code for it. A repetition would fail every time. */
+    private fun isTooLarge(e: Exception) = e is LineSenderException && e.message?.contains("server batch cap") == true
 
     override suspend fun createTable(): Boolean {
         return try {

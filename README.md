@@ -9,7 +9,7 @@ MonsterMQ Core is a high-performance MQTT broker for industrial IoT and real-tim
 - MQTT 3.1.1 with broad MQTT 5 support ([details](doc/mqtt5.md))
 - Native NATS protocol support and MQTT <-> NATS bridging ([details](doc/nats.md))
 - WebSocket, TLS, retained messages, clustering, and MQTT-based system logging ([details](doc/mqtt-logging.md))
-- Storage backends for PostgreSQL, CrateDB, MongoDB, SQLite, and more via JDBC ([database docs](doc/databases.md))
+- Storage backends for PostgreSQL, MonsterDB, CrateDB, MongoDB, SQLite, and more via JDBC ([database docs](doc/databases.md))
 - Archive groups, last-value storage, retention policies, and schema-based JDBC logging ([archiving](doc/archiving.md), [Snowflake](doc/snowflake.md))
 - Device integrations for OPC UA, PLC4X, WinCC OA, WinCC Unified, Neo4j, Kafka, Redis, Telegram, and others
 - Flow engine for visual, JavaScript-based message processing ([details](doc/workflows.md))
@@ -316,6 +316,7 @@ MonsterMQ includes a built-in AI agent framework powered by LangChain4j. Agents 
 | Database | Session Store | Queue Store | Retained / Last Value | Message Archive | Config Store |
 |----------|:---:|:---:|:---:|:---:|:---:|
 | PostgreSQL | Yes | Yes (V2 default, V1) | Yes | Yes | Yes |
+| [MonsterDB](doc/databases.md#monsterdb) | Yes | Yes | Yes | Yes, time series | Yes |
 | MongoDB | Yes | Yes (V2 default, V1) | Yes | Yes | Yes |
 | SQLite | Yes | Yes (V2 default, V1) | Yes | Yes | Yes |
 | CrateDB | - | - | Yes | Yes | - |
@@ -325,7 +326,7 @@ MonsterMQ includes a built-in AI agent framework powered by LangChain4j. Agents 
 
 - **Session Store**, **Queue Store**, and **Config Store** require strict read-after-write consistency. CrateDB is not supported for these due to its eventual consistency model.
 - **Queue Store V2** is the default for all databases. It uses a PGMQ-inspired single-table design with visibility timeout for higher throughput. Use `POSTGRES_V1`, `MONGODB_V1`, or `SQLITE_V1` to select the legacy two-table design.
-- SQLite is not suitable for cluster mode; use PostgreSQL or MongoDB instead.
+- SQLite is not suitable for cluster mode; use PostgreSQL, MonsterDB or MongoDB instead.
 
 ## Default Endpoints
 

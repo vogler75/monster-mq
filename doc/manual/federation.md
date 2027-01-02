@@ -47,7 +47,7 @@ A `FILL` snapshot restores missing retained topics. A manual `POST /peerlink/v1/
 
 ## Core clustering, Kafka bus and Zenoh
 
-Choose a Hazelcast cluster for shared MQTT state and node discovery. Give each member a stable unique `NodeName`. Use a common PostgreSQL or MongoDB database for sessions, queues and configuration, and a shared retained store. Local SQLite and memory remain local. `HAZELCAST` retained storage distributes state in memory. Plan separately for a complete cluster shutdown.
+Choose a Hazelcast cluster for shared MQTT state and node discovery. Give each member a stable unique `NodeName`. Use a common PostgreSQL, MonsterDB or MongoDB database for sessions, queues and configuration, and a shared retained store. Local SQLite and memory remain local. `HAZELCAST` retained storage distributes state in memory. Plan separately for a complete cluster shutdown.
 
 Set `HAZELCAST_MEMBERS` to comma-separated TCP discovery addresses, for example `core-a:5701,core-b:5701`. This overrides multicast discovery. `HAZELCAST_CONFIG` selects a Hazelcast XML file. Verify actual membership and advertised addresses in container environments. Run each member with `-cluster` and check `brokers` for the expected nodes. Test reconnect using the same client ID and persistent session. Connectors are assigned to a node. Plan for reassignment if that node fails and prevent two devices from issuing duplicate writes.
 

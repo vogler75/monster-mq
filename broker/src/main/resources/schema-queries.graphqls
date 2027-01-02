@@ -421,6 +421,7 @@ enum DatabaseConnectionType {
     SQLITE
     CRATEDB
     QUESTDB
+    MONSTERDB
 }
 
 type DatabaseConnectionInfo {

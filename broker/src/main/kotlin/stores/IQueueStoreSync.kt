@@ -6,7 +6,8 @@ enum class QueueStoreType {
     MEMORY,
     POSTGRES,
     MONGODB,
-    SQLITE
+    SQLITE,
+    MONSTERDB
 }
 
 /**

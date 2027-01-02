@@ -65,12 +65,12 @@ class McpHandler(
 
     /**
      * Check if the default archive group supports SQL queries.
-     * SQL is supported by PostgreSQL, CrateDB, and SQLite but NOT by MongoDB or Kafka.
+     * SQL is supported by PostgreSQL, CrateDB, SQLite, and MonsterDB but NOT by MongoDB or Kafka.
      */
     private fun defaultArchiveSupportsSql(): Boolean {
         val defaultArchiveGroup = getArchiveGroup() ?: return false
         return when (defaultArchiveGroup.getArchiveType()) {
-            MessageArchiveType.POSTGRES, MessageArchiveType.CRATEDB, MessageArchiveType.QUESTDB, MessageArchiveType.SQLITE -> true
+            MessageArchiveType.POSTGRES, MessageArchiveType.CRATEDB, MessageArchiveType.QUESTDB, MessageArchiveType.SQLITE, MessageArchiveType.MONSTERDB -> true
             MessageArchiveType.MONGODB, MessageArchiveType.NONE, MessageArchiveType.WINCCOA -> false
         }
     }
@@ -421,8 +421,8 @@ Lists all available archive groups configured in the MonsterMQ broker. This is a
 **Return Value:**
 A table with the following columns:
 - `name`: The archive group name (use this value in the `archiveGroup` parameter of other tools)
-- `archiveType`: The database backend type (POSTGRES, CRATEDB, MONGODB, SQLITE, or NONE)
-- `lastValType`: The last value store type (MEMORY, HAZELCAST, POSTGRES, CRATEDB, MONGODB, SQLITE, or NONE)
+- `archiveType`: The database backend type (POSTGRES, CRATEDB, MONGODB, SQLITE, MONSTERDB, or NONE)
+- `lastValType`: The last value store type (MEMORY, HAZELCAST, POSTGRES, CRATEDB, MONGODB, SQLITE, MONSTERDB, or NONE)
 - `topicFilter`: The MQTT topic patterns this group archives (comma-separated)
 
 **Use Cases:**
@@ -434,7 +434,7 @@ A table with the following columns:
 **Best Practices:**
 - Call this tool first when working with a new MonsterMQ installation
 - Use the returned archive group names in the `archiveGroup` parameter of other tools
-- Note the database type to understand SQL compatibility (POSTGRES, CRATEDB, SQLITE support SQL; MONGODB does not)
+- Note the database type to understand SQL compatibility (POSTGRES, CRATEDB, SQLITE, MONSTERDB support SQL; MONGODB does not)
                 """.trimIndent(),
                 JsonObject()
                     .put("type", "object")
@@ -863,7 +863,7 @@ Retrieves historical MQTT messages for a specific topic within a specified time 
                     readOnlyToolAnnotations("Query Message Archive")
                 )
             )
-        // Only register SQL tool if the default archive supports SQL queries (PostgreSQL, CrateDB, SQLite)
+        // Only register SQL tool if the default archive supports SQL queries (PostgreSQL, CrateDB, SQLite, MonsterDB)
         // MongoDB does not support SQL queries
         if (defaultArchiveSupportsSql()) {
             registerTool(
@@ -878,6 +878,7 @@ Execute SQL queries against historical MQTT topic data stored in the $MCP_ARCHIV
 - PostgreSQL (full support)
 - CrateDB (PostgreSQL-compatible SQL)
 - SQLite (SQLite SQL dialect)
+- MonsterDB (PostgreSQL-compatible SQL with times in UTC; the additional column `value` (float8) has the payload if it is a plain number)
 
 **MQTT Context:**
 - Queries the $MCP_ARCHIVE_TABLE table containing historical MQTT message data

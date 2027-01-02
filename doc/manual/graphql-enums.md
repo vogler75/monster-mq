@@ -14,7 +14,7 @@ See [GraphQL operations](graphql.md) for how to read these signatures and [appli
 
 ## MonsterMQ Core · DatabaseConnectionType
 
-`POSTGRES`, `MONGODB`, `SQLITE`, `CRATEDB`, `QUESTDB`
+`POSTGRES`, `MONGODB`, `SQLITE`, `CRATEDB`, `QUESTDB`, `MONSTERDB`
 
 ## MonsterMQ Core · DataFormat
 
@@ -50,11 +50,11 @@ See [GraphQL operations](graphql.md) for how to read these signatures and [appli
 
 ## MonsterMQ Core · MessageArchiveType
 
-`NONE`, `POSTGRES`, `CRATEDB`, `QUESTDB`, `MONGODB`, `SQLITE`, `WINCCOA`
+`NONE`, `POSTGRES`, `CRATEDB`, `QUESTDB`, `MONGODB`, `SQLITE`, `MONSTERDB`, `WINCCOA`
 
 ## MonsterMQ Core · MessageStoreType
 
-`NONE`, `MEMORY`, `HAZELCAST`, `POSTGRES`, `CRATEDB`, `MONGODB`, `SQLITE`, `WINCCOA`
+`NONE`, `MEMORY`, `HAZELCAST`, `POSTGRES`, `CRATEDB`, `MONGODB`, `SQLITE`, `MONSTERDB`, `WINCCOA`
 
 ## MonsterMQ Core · MqttClientMode
 

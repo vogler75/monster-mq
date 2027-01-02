@@ -18,7 +18,8 @@ class UserStorePostgres(
     private val username: String,
     private val password: String,
     private val vertx: Vertx,
-    private val schema: String? = null
+    private val schema: String? = null,
+    private val dialect: PostgresDialect = PostgresDialect.PostgreSQL
 ): IUserStore {
     private val logger = Utils.getLogger(this::class.java)
 
@@ -26,9 +27,22 @@ class UserStorePostgres(
     private val usersAclTableName = "usersacl"
 
 
-    override fun getType(): StoreType = StoreType.POSTGRES
+    override fun getType(): StoreType = StoreType.valueOf(dialect.storeType)
 
     private var connection: java.sql.Connection? = null
+
+    private fun connect() = java.sql.DriverManager.getConnection(dialect.connectionUrl(url), username, password).also { it.autoCommit = false }
+
+    @Synchronized
+    private fun usableConnection(): java.sql.Connection? {
+        val current = connection
+        if (current != null && dialect.checksUserConnection && !dialect.isUsable(current)) {
+            try { current.close() } catch (_: SQLException) { }
+            connection = connect()
+            logger.info("Database connection restored")
+        }
+        return connection
+    }
 
     private fun rollbackQuietly() {
         try { connection?.rollback() } catch (_: SQLException) { }
@@ -95,8 +109,7 @@ class UserStorePostgres(
 
         vertx.executeBlocking(Callable {
             try {
-                connection = java.sql.DriverManager.getConnection(url, username, password)
-                connection?.autoCommit = false
+                connection = connect()
                 createTablesSync(connection!!)
                 logger.fine("PostgreSQL user management store initialized")
                 true
@@ -143,7 +156,7 @@ class UserStorePostgres(
         vertx.executeBlocking(Callable {
             val sql = "INSERT INTO $usersTableName (username, password_hash, enabled, can_subscribe, can_publish, is_admin) VALUES (?, ?, ?, ?, ?, ?)"
             try {
-                connection?.let { connection ->
+                usableConnection()?.let { connection -> dialect.transaction(connection) {
                     connection.prepareStatement(sql).use { stmt ->
                         stmt.setString(1, user.username)
                         stmt.setString(2, user.passwordHash)
@@ -155,7 +168,7 @@ class UserStorePostgres(
                         connection.commit()
                         result
                     }
-                } ?: false
+                } } ?: false
             } catch (e: SQLException) {
                 rollbackQuietly()
                 logSqlException("Error creating user [${user.username}]", e)
@@ -179,7 +192,7 @@ class UserStorePostgres(
         vertx.executeBlocking(Callable {
             val sql = "UPDATE $usersTableName SET password_hash = ?, enabled = ?, can_subscribe = ?, can_publish = ?, is_admin = ?, updated_at = CURRENT_TIMESTAMP WHERE username = ?"
             try {
-                connection?.let { connection ->
+                usableConnection()?.let { connection -> dialect.transaction(connection) {
                     connection.prepareStatement(sql).use { stmt ->
                         stmt.setString(1, user.passwordHash)
                         stmt.setBoolean(2, user.enabled)
@@ -191,7 +204,7 @@ class UserStorePostgres(
                         connection.commit()
                         result
                     }
-                } ?: false
+                } } ?: false
             } catch (e: SQLException) {
                 rollbackQuietly()
                 logSqlException("Error updating user [${user.username}]", e)
@@ -215,14 +228,14 @@ class UserStorePostgres(
         vertx.executeBlocking(Callable {
             val sql = "DELETE FROM $usersTableName WHERE username = ?"
             try {
-                connection?.let { connection ->
+                usableConnection()?.let { connection -> dialect.transaction(connection) {
                     connection.prepareStatement(sql).use { stmt ->
                         stmt.setString(1, username)
                         val result = stmt.executeUpdate() > 0
                         connection.commit()
                         result
                     }
-                } ?: false
+                } } ?: false
             } catch (e: SQLException) {
                 rollbackQuietly()
                 logSqlException("Error deleting user [$username]", e)
@@ -246,7 +259,7 @@ class UserStorePostgres(
         vertx.executeBlocking(Callable {
             val sql = "SELECT username, password_hash, enabled, can_subscribe, can_publish, is_admin, created_at, updated_at FROM $usersTableName WHERE username = ?"
             try {
-                connection?.let { connection ->
+                usableConnection()?.let { connection ->
                     val resultVal = connection.prepareStatement(sql).use { stmt ->
                         stmt.setString(1, username)
                         val rs = stmt.executeQuery()
@@ -289,7 +302,7 @@ class UserStorePostgres(
         vertx.executeBlocking(Callable {
             val sql = "SELECT username, password_hash, enabled, can_subscribe, can_publish, is_admin, created_at, updated_at FROM $usersTableName ORDER BY username"
             try {
-                connection?.let { connection ->
+                usableConnection()?.let { connection ->
                     val resultVal = connection.prepareStatement(sql).use { stmt ->
                         val rs = stmt.executeQuery()
                         val users = mutableListOf<User>()
@@ -313,6 +326,7 @@ class UserStorePostgres(
             } catch (e: SQLException) {
                 rollbackQuietly()
                 logSqlException("Error getting all users", e)
+                if (dialect.checksUserConnection) throw e
                 emptyList()
             }
         }).onComplete { result ->
@@ -320,7 +334,7 @@ class UserStorePostgres(
                 promise.complete(result.result())
             } else {
                 logger.severe("Error in getAllUsers: ${result.cause()?.message}")
-                promise.complete(emptyList())
+                if (dialect.checksUserConnection) promise.fail(result.cause()) else promise.complete(emptyList())
             }
         }
 
@@ -353,7 +367,7 @@ class UserStorePostgres(
         vertx.executeBlocking(Callable {
             val sql = "INSERT INTO $usersAclTableName (username, topic_pattern, can_subscribe, can_publish, priority) VALUES (?, ?, ?, ?, ?)"
             try {
-                connection?.let { connection ->
+                usableConnection()?.let { connection -> dialect.transaction(connection) {
                     connection.prepareStatement(sql).use { stmt ->
                         stmt.setString(1, rule.username)
                         stmt.setString(2, rule.topicPattern)
@@ -364,7 +378,7 @@ class UserStorePostgres(
                         connection.commit()
                         result
                     }
-                } ?: false
+                } } ?: false
             } catch (e: SQLException) {
                 rollbackQuietly()
                 logSqlException("Error creating ACL rule for user [${rule.username}]", e)
@@ -393,7 +407,7 @@ class UserStorePostgres(
                     logger.warning("updateAclRule invalid id [${rule.id}]")
                     return@Callable false
                 }
-                connection?.let { connection ->
+                usableConnection()?.let { connection -> dialect.transaction(connection) {
                     connection.prepareStatement(sql).use { stmt ->
                         stmt.setString(1, rule.username)
                         stmt.setString(2, rule.topicPattern)
@@ -405,7 +419,7 @@ class UserStorePostgres(
                         connection.commit()
                         result
                     }
-                } ?: false
+                } } ?: false
             } catch (e: SQLException) {
                 rollbackQuietly()
                 logSqlException("Error updating ACL rule [${rule.id}]", e)
@@ -434,14 +448,14 @@ class UserStorePostgres(
                     logger.warning("deleteAclRule invalid id [$id]")
                     return@Callable false
                 }
-                connection?.let { connection ->
+                usableConnection()?.let { connection -> dialect.transaction(connection) {
                     connection.prepareStatement(sql).use { stmt ->
                         stmt.setInt(1, idInt)
                         val result = stmt.executeUpdate() > 0
                         connection.commit()
                         result
                     }
-                } ?: false
+                } } ?: false
             } catch (e: SQLException) {
                 rollbackQuietly()
                 logSqlException("Error deleting ACL rule [$id]", e)
@@ -470,7 +484,7 @@ class UserStorePostgres(
                     logger.warning("getAclRule invalid id [$id]")
                     return@Callable null
                 }
-                connection?.let { connection ->
+                usableConnection()?.let { connection ->
                     val resultVal = connection.prepareStatement(sql).use { stmt ->
                         stmt.setInt(1, idInt)
                         val rs = stmt.executeQuery()
@@ -512,7 +526,7 @@ class UserStorePostgres(
         vertx.executeBlocking(Callable {
             val sql = "SELECT id, username, topic_pattern, can_subscribe, can_publish, priority, created_at FROM $usersAclTableName WHERE username = ? ORDER BY priority DESC"
             try {
-                connection?.let { connection ->
+                usableConnection()?.let { connection ->
                     val resultVal = connection.prepareStatement(sql).use { stmt ->
                         stmt.setString(1, username)
                         val rs = stmt.executeQuery()
@@ -556,7 +570,7 @@ class UserStorePostgres(
         vertx.executeBlocking(Callable {
             val sql = "SELECT id, username, topic_pattern, can_subscribe, can_publish, priority, created_at FROM $usersAclTableName ORDER BY priority DESC"
             try {
-                connection?.let { connection ->
+                usableConnection()?.let { connection ->
                     val resultVal = connection.prepareStatement(sql).use { stmt ->
                         val rs = stmt.executeQuery()
                         val rules = mutableListOf<AclRule>()
@@ -579,6 +593,7 @@ class UserStorePostgres(
             } catch (e: SQLException) {
                 rollbackQuietly()
                 logSqlException("Error getting all ACL rules", e)
+                if (dialect.checksUserConnection) throw e
                 emptyList()
             }
         }).onComplete { result ->
@@ -586,7 +601,7 @@ class UserStorePostgres(
                 promise.complete(result.result())
             } else {
                 logger.severe("Error in getAllAclRules: ${result.cause()?.message}")
-                promise.complete(emptyList())
+                if (dialect.checksUserConnection) promise.fail(result.cause()) else promise.complete(emptyList())
             }
         }
 
@@ -605,7 +620,8 @@ class UserStorePostgres(
                 promise.complete(result.result())
             } else {
                 logger.severe("Error in loadAllUsersAndAcls: ${result.cause()?.message}")
-                promise.complete(Pair(emptyList(), emptyList()))
+                // Without users the cache would reject everybody, so it keeps the old ones
+                if (dialect.checksUserConnection) promise.fail(result.cause()) else promise.complete(Pair(emptyList(), emptyList()))
             }
         }
 

@@ -122,7 +122,7 @@ Prevents stale messages from being delivered to offline clients by setting a tim
 - Expiry interval decremented when forwarding (per MQTT v5 spec)
 - Background cleanup task purges expired messages every 60 seconds
 
-**Database Support:** SQLite, PostgreSQL, MongoDB for persistent session queues
+**Database Support:** SQLite, PostgreSQL, MonsterDB, MongoDB for persistent session queues
 
 ---
 

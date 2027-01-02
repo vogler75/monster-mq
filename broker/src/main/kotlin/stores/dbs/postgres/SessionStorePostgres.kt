@@ -4,7 +4,6 @@ import at.rocworks.Const
 import at.rocworks.Utils
 import at.rocworks.data.BrokerMessage
 import at.rocworks.data.MqttSubscription
-import at.rocworks.stores.DatabaseConnection
 import at.rocworks.stores.ISessionStoreSync
 import at.rocworks.stores.SessionStoreType
 import at.rocworks.stores.WILL_DELAY
@@ -19,7 +18,8 @@ class SessionStorePostgres(
     private val url: String,
     private val username: String,
     private val password: String,
-    private val schema: String? = null
+    private val schema: String? = null,
+    private val dialect: PostgresDialect = PostgresDialect.PostgreSQL
 ): AbstractVerticle(), ISessionStoreSync {
     private val logger = Utils.getLogger(this::class.java)
 
@@ -30,9 +30,9 @@ class SessionStorePostgres(
     private val sessionsTableName = "sessions"
     private val subscriptionsTableName = "subscriptions"
 
-    override fun getType(): SessionStoreType = SessionStoreType.POSTGRES
+    override fun getType(): SessionStoreType = SessionStoreType.valueOf(dialect.storeType)
 
-    private val db = object : DatabaseConnection(logger, url, username, password) {
+    private val db = object : PostgresConnection(logger, url, username, password, dialect) {
         override fun init(connection: Connection): Future<Void> {
             val promise = Promise.promise<Void>()
             try {
@@ -119,7 +119,7 @@ class SessionStorePostgres(
                 var rows = 0
                 val sql = "SELECT client_id, array_to_string(topic, '/'), qos, no_local, retain_handling, retain_as_published, subscription_id FROM $subscriptionsTableName "
                 connection.prepareStatement(sql).use { preparedStatement ->
-                    val resultSet = preparedStatement.executeQuery()
+                    val resultSet = dialect.whenNotBusy(connection) { preparedStatement.executeQuery().also { connection.commit() } }
                     while (resultSet.next()) {
                         val clientId = resultSet.getString(1)
                         val topic = resultSet.getString(2)
@@ -132,7 +132,6 @@ class SessionStorePostgres(
                         rows++
                     }
                 }
-                connection.commit()
             } ?: run {
                 logger.severe("Iterating subscription table not possible without database connection! [${Utils.getCurrentFunctionName()}]")
             }
@@ -147,13 +146,12 @@ class SessionStorePostgres(
             db.connection?.let { connection ->
                 "SELECT client_id FROM $sessionsTableName WHERE connected = FALSE AND clean_session = FALSE".let { sql ->
                     connection.prepareStatement(sql).use { preparedStatement ->
-                        val resultSet = preparedStatement.executeQuery()
+                        val resultSet = dialect.whenNotBusy(connection) { preparedStatement.executeQuery().also { connection.commit() } }
                         while (resultSet.next()) {
                             callback(resultSet.getString(1))
                         }
                     }
                 }
-                connection.commit()
             } ?: run {
                 logger.severe("Iterating offline clients not possible without database connection! [${Utils.getCurrentFunctionName()}]")
             }
@@ -168,7 +166,7 @@ class SessionStorePostgres(
             db.connection?.let { connection ->
                 "SELECT client_id, node_id FROM $sessionsTableName WHERE connected = TRUE".let { sql ->
                     connection.prepareStatement(sql).use { preparedStatement ->
-                        val resultSet = preparedStatement.executeQuery()
+                        val resultSet = dialect.whenNotBusy(connection) { preparedStatement.executeQuery().also { connection.commit() } }
                         while (resultSet.next()) {
                             val clientId = resultSet.getString(1)
                             val nodeId = resultSet.getString(2) ?: ""
@@ -176,7 +174,6 @@ class SessionStorePostgres(
                         }
                     }
                 }
-                connection.commit()
             } ?: throw SQLException("No database connection")
         } catch (e: SQLException) {
             try { db.connection?.rollback() } catch (_: Exception) {}
@@ -189,7 +186,7 @@ class SessionStorePostgres(
             db.connection?.let { connection ->
                 "SELECT client_id, node_id, connected, clean_session FROM $sessionsTableName".let { sql ->
                     connection.prepareStatement(sql).use { preparedStatement ->
-                        val resultSet = preparedStatement.executeQuery()
+                        val resultSet = dialect.whenNotBusy(connection) { preparedStatement.executeQuery().also { connection.commit() } }
                         while (resultSet.next()) {
                             val clientId = resultSet.getString(1)
                             val nodeId = resultSet.getString(2) ?: ""
@@ -199,7 +196,6 @@ class SessionStorePostgres(
                         }
                     }
                 }
-                connection.commit()
             } ?: run {
                 logger.severe("Iterating all sessions not possible without database connection! [${Utils.getCurrentFunctionName()}]")
             }
@@ -216,7 +212,7 @@ class SessionStorePostgres(
                 "FROM $sessionsTableName WHERE node_id = ? AND connected = TRUE").let { sql ->
                     connection.prepareStatement(sql).use { preparedStatement ->
                         preparedStatement.setString(1, nodeId)
-                        val resultSet = preparedStatement.executeQuery()
+                        val resultSet = dialect.whenNotBusy(connection) { preparedStatement.executeQuery().also { connection.commit() } }
                         while (resultSet.next()) {
                             val clientId = resultSet.getString(1)
                             val cleanSession = resultSet.getBoolean(2)
@@ -236,7 +232,6 @@ class SessionStorePostgres(
                         }
                     }
                 }
-                connection.commit()
             } ?: throw SQLException("No database connection")
         } catch (e: SQLException) {
             try { db.connection?.rollback() } catch (_: Exception) {}
@@ -254,7 +249,7 @@ class SessionStorePostgres(
                   "information = EXCLUDED.information, "+
                   "update_time = CURRENT_TIMESTAMP"
         try {
-            db.connection?.let { connection ->
+            db.connection?.let { connection -> dialect.transaction(connection) {
                 connection.prepareStatement(sql).use { preparedStatement ->
                     preparedStatement.setString(1, clientId)
                     preparedStatement.setString(2, nodeId)
@@ -264,7 +259,7 @@ class SessionStorePostgres(
                     preparedStatement.executeUpdate()
                 }
                 connection.commit()
-            } ?: throw SQLException("No database connection")
+            } } ?: throw SQLException("No database connection")
         } catch (e: SQLException) {
             try { db.connection?.rollback() } catch (_: Exception) {}
             throw e
@@ -274,7 +269,7 @@ class SessionStorePostgres(
     override fun setConnected(clientId: String, nodeId: String, connected: Boolean) {
         val sql = "UPDATE $sessionsTableName SET connected = ?, update_time = CURRENT_TIMESTAMP WHERE client_id = ? AND node_id = ?"
         try {
-            db.connection?.let { connection ->
+            db.connection?.let { connection -> dialect.transaction(connection) {
                 connection.prepareStatement(sql).use { preparedStatement ->
                     preparedStatement.setBoolean(1, connected)
                     preparedStatement.setString(2, clientId)
@@ -282,7 +277,7 @@ class SessionStorePostgres(
                     preparedStatement.executeUpdate()
                 }
                 connection.commit()
-            }
+            } }
         } catch (e: SQLException) {
             logger.warning("Error at updating client [${e.message}] SQL: [$sql] [${Utils.getCurrentFunctionName()}]")
             try { db.connection?.rollback() } catch (_: Exception) {}
@@ -292,7 +287,7 @@ class SessionStorePostgres(
     override fun isConnected(clientId: String): Boolean {
         val sql = "SELECT connected FROM $sessionsTableName WHERE client_id = ?"
         try {
-            db.connection?.let { connection ->
+            db.connection?.let { connection -> dialect.whenNotBusy(connection) {
                 val resultVal = connection.prepareStatement(sql).use { preparedStatement ->
                     preparedStatement.setString(1, clientId)
                     val resultSet = preparedStatement.executeQuery()
@@ -301,8 +296,8 @@ class SessionStorePostgres(
                     } else false
                 }
                 connection.commit()
-                return resultVal
-            }
+                resultVal
+            } }?.let { return it }
         } catch (e: SQLException) {
             logger.warning("Error at fetching client [${e.message}] SQL: [$sql] [${Utils.getCurrentFunctionName()}]")
             try { db.connection?.rollback() } catch (_: Exception) {}
@@ -316,15 +311,15 @@ class SessionStorePostgres(
     override fun isPresent(clientId: String): Boolean {
         val sql = "SELECT client_id FROM $sessionsTableName WHERE client_id = ? AND clean_session = FALSE"
         try {
-            db.connection?.let { connection ->
+            db.connection?.let { connection -> dialect.whenNotBusy(connection) {
                 val resultVal = connection.prepareStatement(sql).use { preparedStatement ->
                     preparedStatement.setString(1, clientId)
                     val resultSet = preparedStatement.executeQuery()
                     resultSet.next()
                 }
                 connection.commit()
-                return resultVal
-            }
+                resultVal
+            } }?.let { return it }
         } catch (e: SQLException) {
             logger.warning("Error at fetching client [${e.message}] SQL: [$sql] [${Utils.getCurrentFunctionName()}]")
             try { db.connection?.rollback() } catch (_: Exception) {}
@@ -338,7 +333,7 @@ class SessionStorePostgres(
                 "WHERE client_id = ?"
         try {
             logger.fine { "Setting last will for client [$clientId] [${Utils.getCurrentFunctionName()}]" }
-            db.connection?.let { connection ->
+            db.connection?.let { connection -> dialect.transaction(connection) {
                 connection.prepareStatement(sql).use { preparedStatement ->
                     preparedStatement.setString(1, message?.topicName)
                     preparedStatement.setBytes(2, message?.payload)
@@ -350,7 +345,7 @@ class SessionStorePostgres(
                     preparedStatement.executeUpdate()
                 }
                 connection.commit()
-            } ?: throw SQLException("No database connection")
+            } } ?: throw SQLException("No database connection")
         } catch (e: SQLException) {
             try { db.connection?.rollback() } catch (_: Exception) {}
             throw e
@@ -361,7 +356,7 @@ class SessionStorePostgres(
         val sql = "INSERT INTO $subscriptionsTableName (client_id, topic, qos, wildcard, no_local, retain_handling, retain_as_published, subscription_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "+
                   "ON CONFLICT (client_id, topic) DO UPDATE SET qos = EXCLUDED.qos, no_local = EXCLUDED.no_local, retain_handling = EXCLUDED.retain_handling, retain_as_published = EXCLUDED.retain_as_published, subscription_id = EXCLUDED.subscription_id"
         try {
-            db.connection?.let { connection ->
+            db.connection?.let { connection -> dialect.transaction(connection) {
                 connection.prepareStatement(sql).use { preparedStatement ->
                     subscriptions.forEach { subscription ->
                         val levels = Utils.getTopicLevels(subscription.topicName).toTypedArray()
@@ -378,7 +373,7 @@ class SessionStorePostgres(
                     preparedStatement.executeBatch()
                 }
                 connection.commit()
-            }
+            } }
         } catch (e: SQLException) {
             logger.warning("Error at inserting subscription [${e.message}] SQL: [$sql] [${Utils.getCurrentFunctionName()}]")
             try { db.connection?.rollback() } catch (_: Exception) {}
@@ -388,7 +383,7 @@ class SessionStorePostgres(
     override fun delSubscriptions(subscriptions: List<MqttSubscription>) {
         val sql = "DELETE FROM $subscriptionsTableName WHERE client_id = ? AND topic = ?"
         try {
-            db.connection?.let { connection ->
+            db.connection?.let { connection -> dialect.transaction(connection) {
                 connection.prepareStatement(sql).use { preparedStatement ->
                     subscriptions.forEach { subscription ->
                         val levels = Utils.getTopicLevels(subscription.topicName).toTypedArray()
@@ -399,7 +394,7 @@ class SessionStorePostgres(
                     preparedStatement.executeBatch()
                 }
                 connection.commit()
-            }
+            } }
         } catch (e: SQLException) {
             logger.warning("Error at removing subscription [${e.message}] SQL: [$sql] [${Utils.getCurrentFunctionName()}]")
             try { db.connection?.rollback() } catch (_: Exception) {}
@@ -411,28 +406,31 @@ class SessionStorePostgres(
             try {
                 val connection = db.connection ?: return
                 val subscriptions = ArrayList<MqttSubscription>()
-                "DELETE FROM $subscriptionsTableName WHERE client_id = ? RETURNING topic, qos".let { sql ->
-                    connection.prepareStatement(sql).use { preparedStatement ->
-                        preparedStatement.setString(1, clientId)
-                        val resultSet = preparedStatement.executeQuery()
-                        while (resultSet.next()) {
-                            val topic = resultSet.getArray(1).array
-                            val qos = MqttQoS.valueOf(resultSet.getInt(2))
-                            if (topic is Array<*>)
-                                subscriptions.add(MqttSubscription(clientId, topic.joinToString("/"), qos))
+                dialect.whenNotBusy(connection) {
+                    subscriptions.clear()
+                    "DELETE FROM $subscriptionsTableName WHERE client_id = ? RETURNING topic, qos".let { sql ->
+                        connection.prepareStatement(sql).use { preparedStatement ->
+                            preparedStatement.setString(1, clientId)
+                            val resultSet = preparedStatement.executeQuery()
+                            while (resultSet.next()) {
+                                val topic = resultSet.getArray(1).array
+                                val qos = MqttQoS.valueOf(resultSet.getInt(2))
+                                if (topic is Array<*>)
+                                    subscriptions.add(MqttSubscription(clientId, topic.joinToString("/"), qos))
+                            }
                         }
                     }
-                }
 
-                // Remove the client from the session table
-                "DELETE FROM $sessionsTableName WHERE client_id = ?".let { sql ->
-                    connection.prepareStatement(sql).use { preparedStatement ->
-                        preparedStatement.setString(1, clientId)
-                        preparedStatement.executeUpdate()
+                    // Remove the client from the session table
+                    "DELETE FROM $sessionsTableName WHERE client_id = ?".let { sql ->
+                        connection.prepareStatement(sql).use { preparedStatement ->
+                            preparedStatement.setString(1, clientId)
+                            preparedStatement.executeUpdate()
+                        }
                     }
-                }
 
-                connection.commit()
+                    connection.commit()
+                }
                 subscriptions.forEach(callback)
                 return
             } catch (e: SQLException) {
@@ -472,12 +470,14 @@ class SessionStorePostgres(
         if (clientIds.isEmpty()) return
         val connection = db.connection ?: throw SQLException("No database connection")
         try {
-            connection.prepareStatement(sql).use { ps ->
-                ps.setArray(1, connection.createArrayOf("text", clientIds.toTypedArray()))
-                nodeId?.let { ps.setString(2, it) }
-                ps.executeUpdate()
+            dialect.whenNotBusy(connection) {
+                connection.prepareStatement(sql).use { ps ->
+                    ps.setArray(1, connection.createArrayOf("text", clientIds.toTypedArray()))
+                    nodeId?.let { ps.setString(2, it) }
+                    ps.executeUpdate()
+                }
+                connection.commit()
             }
-            connection.commit()
         } catch (e: SQLException) {
             try { connection.rollback() } catch (_: SQLException) {}
             // 54000: MonsterDB limits the size of a transaction
@@ -492,31 +492,43 @@ class SessionStorePostgres(
         }
     }
 
+    private val purgeAll = listOf(
+        // Delete clean sessions
+        "DELETE FROM $sessionsTableName WHERE clean_session = TRUE",
+        // Delete orphaned subscriptions using NOT EXISTS for better performance
+        """
+        DELETE FROM $subscriptionsTableName s
+        WHERE NOT EXISTS (
+            SELECT 1 FROM $sessionsTableName sess
+            WHERE sess.client_id = s.client_id
+        )
+        """.trimIndent(),
+        // Mark all sessions as disconnected
+        "UPDATE $sessionsTableName SET connected = FALSE"
+    )
+
+    // The same for a database that does not accept so many changes in one transaction
+    private val purgeInParts = listOf(
+        "DELETE FROM $sessionsTableName WHERE client_id IN (SELECT client_id FROM $sessionsTableName WHERE clean_session = TRUE LIMIT ?)",
+        "DELETE FROM $subscriptionsTableName WHERE (client_id, topic) IN (SELECT client_id, topic FROM $subscriptionsTableName s " +
+            "WHERE NOT EXISTS (SELECT 1 FROM $sessionsTableName sess WHERE sess.client_id = s.client_id) LIMIT ?)",
+        "UPDATE $sessionsTableName SET connected = FALSE WHERE client_id IN (SELECT client_id FROM $sessionsTableName WHERE connected = TRUE LIMIT ?)"
+    )
+
     override fun purgeSessions() {
         try {
             val startTime = System.currentTimeMillis()
             db.connection?.let { connection ->
-                connection.createStatement().use { statement ->
-                    // Delete clean sessions
-                    statement.executeUpdate(
-                        "DELETE FROM $sessionsTableName WHERE clean_session = TRUE"
-                    )
-                    // Delete orphaned subscriptions using NOT EXISTS for better performance
-                    statement.executeUpdate(
-                        """
-                        DELETE FROM $subscriptionsTableName s
-                        WHERE NOT EXISTS (
-                            SELECT 1 FROM $sessionsTableName sess
-                            WHERE sess.client_id = s.client_id
-                        )
-                        """.trimIndent()
-                    )
-                    // Mark all sessions as disconnected
-                    statement.executeUpdate(
-                        "UPDATE $sessionsTableName SET connected = FALSE"
-                    )
+                try {
+                    dialect.transaction(connection) {
+                        connection.createStatement().use { statement -> purgeAll.forEach(statement::executeUpdate) }
+                        connection.commit()
+                    }
+                } catch (e: SQLException) {
+                    if (!dialect.isTooLarge(e)) throw e
+                    connection.rollback()
+                    purgeInParts.forEach { writeInParts(connection, dialect, it) }
                 }
-                connection.commit()
                 val duration = (System.currentTimeMillis() - startTime) / 1000.0
                 logger.fine("Purging sessions finished in $duration seconds [${Utils.getCurrentFunctionName()}]")
             } ?: logger.warning("No database connection available for purging sessions [${Utils.getCurrentFunctionName()}]")

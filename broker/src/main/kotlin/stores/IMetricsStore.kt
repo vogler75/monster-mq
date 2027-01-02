@@ -12,7 +12,8 @@ enum class MetricsStoreType {
     POSTGRES,
     CRATEDB,
     MONGODB,
-    SQLITE
+    SQLITE,
+    MONSTERDB
 }
 
 enum class MetricKind {

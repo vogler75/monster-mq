@@ -9,6 +9,7 @@ import io.vertx.core.buffer.Buffer
 import io.vertx.core.eventbus.Message
 import io.vertx.core.json.JsonArray
 import io.vertx.core.json.JsonObject
+import java.io.File
 import java.sql.Connection
 import java.sql.DriverManager
 import java.sql.PreparedStatement
@@ -111,6 +112,7 @@ class SQLiteVerticle : AbstractVerticle() {
     private fun getOrCreateConnection(dbPath: String): Connection {
         return connections.computeIfAbsent(dbPath) { path ->
             val isMemoryDatabase = SQLiteDatabasePath.isMemory(path)
+            if (!isMemoryDatabase) File(SQLiteDatabasePath.connectionPath(path)).parentFile?.mkdirs()
             val connection = DriverManager.getConnection(SQLiteDatabasePath.jdbcUrl(path), "", "")
             
             // Configure SQLite for optimal concurrent access

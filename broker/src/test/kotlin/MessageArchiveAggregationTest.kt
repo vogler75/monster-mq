@@ -5,6 +5,7 @@ import at.rocworks.stores.IMessageArchiveExtended
 import at.rocworks.stores.PayloadFormat
 import at.rocworks.stores.cratedb.MessageArchiveCrateDB
 import at.rocworks.stores.mongodb.MessageArchiveMongoDB
+import at.rocworks.stores.monsterdb.MessageArchiveMonsterDB
 import at.rocworks.stores.postgres.MessageArchivePostgres
 import at.rocworks.stores.sqlite.MessageArchiveSQLite
 import at.rocworks.stores.sqlite.SQLiteVerticle
@@ -29,10 +30,11 @@ import java.util.concurrent.atomic.AtomicReference
  * is NULL: it moves neither AVG/MIN/MAX nor COUNT, and no backend fails on it. The same payloads
  * and expectations are in monster-mq-edge test/integration/archive_aggregate_test.go.
  *
- * Postgres, MongoDB and CrateDB run when their environment variables are set:
+ * Postgres, MonsterDB, MongoDB and CrateDB run when their environment variables are set:
  * MONSTERMQ_TEST_POSTGRES_URL (jdbc:postgresql://..) with MONSTERMQ_TEST_POSTGRES_USER and
- * MONSTERMQ_TEST_POSTGRES_PASSWORD, MONSTERMQ_TEST_MONGODB_URL (mongodb://..) with optional
- * MONSTERMQ_TEST_MONGODB_DB, and MONSTERMQ_TEST_CRATEDB_URL (jdbc:postgresql://..:5432/doc).
+ * MONSTERMQ_TEST_POSTGRES_PASSWORD, the same for MONSTERMQ_TEST_MONSTERDB_*,
+ * MONSTERMQ_TEST_MONGODB_URL (mongodb://..) with optional MONSTERMQ_TEST_MONGODB_DB,
+ * and MONSTERMQ_TEST_CRATEDB_URL (jdbc:postgresql://..:5432/doc).
  */
 class MessageArchiveAggregationTest {
 
@@ -93,6 +95,19 @@ class MessageArchiveAggregationTest {
         for (format in PayloadFormat.entries) {
             val archive = MessageArchivePostgres(uniqueName(format), url!!, user, password, format)
             deploy(archive, "postgres archive")
+            withTable(archive) { check(archive, format) }
+        }
+    }
+
+    @Test
+    fun monsterdbRawFieldSkipsNonNumbers() {
+        val url = System.getenv("MONSTERMQ_TEST_MONSTERDB_URL")
+        assumeTrue("MONSTERMQ_TEST_MONSTERDB_URL not set", !url.isNullOrBlank())
+        val user = System.getenv("MONSTERMQ_TEST_MONSTERDB_USER") ?: ""
+        val password = System.getenv("MONSTERMQ_TEST_MONSTERDB_PASSWORD") ?: ""
+        for (format in PayloadFormat.entries) {
+            val archive = MessageArchiveMonsterDB(uniqueName(format), url!!, user, password, format)
+            deploy(archive, "monsterdb archive")
             withTable(archive) { check(archive, format) }
         }
     }

@@ -85,7 +85,7 @@ The broker configuration is defined in `config.yaml`.
 The draft-07 JSON schema is provided in `yaml-json-schema.json` in this directory.
 
 ### Key Configuration Concepts:
-- **`DefaultStoreType`**: Default database backend (`SQLITE`, `POSTGRES`, `MONGODB`, `CRATEDB`, `MEMORY`). Defaults to `SQLITE`.
+- **`DefaultStoreType`**: Default database backend (`SQLITE`, `POSTGRES`, `MONGODB`, `MONSTERDB`, `CRATEDB`, `MEMORY`). Defaults to `SQLITE`.
 - **`SQLite.Path`**: Directory for SQLite database files (defaults to `"sqlite"`).
 - **`Features`**: Map of feature flags (`OpcUa`, `MqttClient`, `FlowEngine`, `Agents`, `GenAi`, `Mcp`, `Plc4x`, `SparkplugB`, etc.).
 - **`UserManagement`**: Authentication and ACL rules (`Enabled: false` by default for quickstart).
@@ -97,6 +97,7 @@ The draft-07 JSON schema is provided in `yaml-json-schema.json` in this director
 - **SQLite (Default)**: Zero external setup. Database files are stored locally under `./sqlite/`.
 - **PostgreSQL**: Set `DefaultStoreType: POSTGRES` and configure connection details under `Postgres: { Url, User, Pass }`.
 - **MongoDB**: Set `DefaultStoreType: MONGODB` and configure `MongoDB: { Url, Database }`.
+- **MonsterDB**: Set `DefaultStoreType: MONSTERDB` and configure `MonsterDB: { Url, User, Pass }`.
 
 ## CLI Arguments
 

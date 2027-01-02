@@ -3,7 +3,6 @@ package at.rocworks.stores.postgres
 import at.rocworks.Const
 import at.rocworks.Utils
 import at.rocworks.data.BrokerMessage
-import at.rocworks.stores.DatabaseConnection
 import at.rocworks.stores.IMessageStoreExtended
 import at.rocworks.stores.MessageStoreType
 import at.rocworks.stores.PayloadFormat
@@ -20,7 +19,8 @@ class MessageStorePostgres(
     private val username: String,
     private val password: String,
     private val schema: String? = null,
-    private val payloadFormat: PayloadFormat = PayloadFormat.DEFAULT
+    private val payloadFormat: PayloadFormat = PayloadFormat.DEFAULT,
+    private val dialect: PostgresDialect = PostgresDialect.PostgreSQL
 ): AbstractVerticle(), IMessageStoreExtended {
     private val logger = Utils.getLogger(this::class.java, name)
     private val tableName = name.lowercase()
@@ -44,7 +44,7 @@ class MessageStorePostgres(
     }
 
 
-    private val db = object : DatabaseConnection(logger, url, username, password) {
+    private val db = object : PostgresConnection(logger, url, username, password, dialect) {
         override fun init(connection: Connection): Future<Void> {
             val promise = Promise.promise<Void>()
             try {
@@ -120,7 +120,7 @@ class MessageStorePostgres(
     }
 
     override fun getName(): String = name
-    override fun getType(): MessageStoreType = MessageStoreType.POSTGRES
+    override fun getType(): MessageStoreType = MessageStoreType.valueOf(dialect.storeType)
 
     override fun getConnectionStatus(): Boolean = db.getConnectionStatus()
 
@@ -138,7 +138,7 @@ class MessageStorePostgres(
 
     override fun get(topicName: String): BrokerMessage? {
         try {
-            db.connection?.let { connection ->
+            db.connection?.let { connection -> dialect.whenNotBusy(connection) {
                 val sql = """SELECT payload_blob, qos, retained, client_id, message_uuid, creation_time, message_expiry_interval,
                              payload_format_indicator, content_type, response_topic, correlation_data, user_properties FROM $tableName 
                              WHERE topic = ?"""
@@ -173,8 +173,8 @@ class MessageStorePostgres(
                     } else null
                 }
                 connection.commit()
-                return resultVal
-            }
+                resultVal
+            } }?.let { return it }
         } catch (e: SQLException) {
             logger.severe("Error fetching data for topic [$topicName]: ${e.message} [${Utils.getCurrentFunctionName()}]")
             try { db.connection?.rollback() } catch (_: Exception) {}
@@ -219,9 +219,9 @@ class MessageStorePostgres(
                    """
 
         try {
-            db.connection?.let { connection ->
+            db.connection?.let { connection -> dialect.writeMessages(connection, messages, payloadFormat == PayloadFormat.JSON, logger) { part, asJson ->
                 connection.prepareStatement(sql).use { preparedStatement ->
-                    messages.forEach { message ->
+                    part.forEach { message ->
                         val (first, rest, last) = splitTopic(message.topicName)
                         preparedStatement.setString(1, message.topicName)
                         repeat(MAX_FIXED_TOPIC_LEVELS) { preparedStatement.setString(it + 2, first.getOrNull(it) ?: "") }
@@ -230,11 +230,12 @@ class MessageStorePostgres(
                         preparedStatement.setTimestamp(MAX_FIXED_TOPIC_LEVELS + 4, Timestamp.from(message.time))
 
                         // Handle payload based on configured format
-                        if (payloadFormat == PayloadFormat.JSON) {
-                            val payloadJson = message.getPayloadAsJson()
+                        if (asJson) {
+                            val payloadJson = dialect.payloadAsJson(message)
                             if (payloadJson != null) {
                                 // JSON format configured and payload is valid JSON
-                                preparedStatement.setNull(MAX_FIXED_TOPIC_LEVELS + 5, Types.BINARY) // payload_blob = NULL
+                                if (dialect.keepsPayloadOfJson) preparedStatement.setBytes(MAX_FIXED_TOPIC_LEVELS + 5, message.payload)
+                                else preparedStatement.setNull(MAX_FIXED_TOPIC_LEVELS + 5, Types.BINARY) // payload_blob = NULL
                                 preparedStatement.setString(MAX_FIXED_TOPIC_LEVELS + 6, payloadJson) // payload_json = JSON
                             } else {
                                 // JSON format configured but payload is not valid JSON - store as binary
@@ -271,7 +272,7 @@ class MessageStorePostgres(
                     preparedStatement.executeBatch()
                 }
                 connection.commit()
-            }
+            } }
         } catch (e: SQLException) {
             logger.severe("Error inserting batch data [${e.errorCode}] [${e.message}] [${Utils.getCurrentFunctionName()}]")
             try { db.connection?.rollback() } catch (_: Exception) {}
@@ -281,7 +282,7 @@ class MessageStorePostgres(
     override fun delAll(topics: List<String>) {
         val sql = "DELETE FROM $tableName WHERE topic = ?"
         try {
-            db.connection?.let { connection ->
+            db.connection?.let { connection -> dialect.transaction(connection) {
                 connection.prepareStatement(sql).use { preparedStatement ->
                     for (topic in topics) {
                         preparedStatement.setString(1, topic)
@@ -290,7 +291,7 @@ class MessageStorePostgres(
                     preparedStatement.executeBatch()
                 }
                 connection.commit()
-            }
+            } }
         } catch (e: SQLException) {
             logger.severe("Error deleting batch data [${e.message}] [${Utils.getCurrentFunctionName()}]")
             try { db.connection?.rollback() } catch (_: Exception) {}
@@ -328,7 +329,7 @@ class MessageStorePostgres(
                 logger.fine { "SQL: $sql [${Utils.getCurrentFunctionName()}]" }
                 connection.prepareStatement(sql).use { preparedStatement ->
                     filter.forEachIndexed { i, x -> preparedStatement.setString(i + 1, x.second) }
-                    val resultSet = preparedStatement.executeQuery()
+                    val resultSet = dialect.whenNotBusy(connection) { preparedStatement.executeQuery().also { connection.commit() } }
                     val currentTimeMillis = System.currentTimeMillis()
                     while (resultSet.next()) {
                         val topic = resultSet.getString(1)
@@ -368,7 +369,6 @@ class MessageStorePostgres(
                         callback(message)
                     }
                 }
-                connection.commit()
             }
         } catch (e: SQLException) {
             logger.severe("Error finding data for topic [$topicName]: ${e.message} [${Utils.getCurrentFunctionName()}]")
@@ -434,7 +434,7 @@ class MessageStorePostgres(
                         }
                     }
 
-                    val resultSet = preparedStatement.executeQuery()
+                    val resultSet = dialect.whenNotBusy(connection) { preparedStatement.executeQuery().also { connection.commit() } }
                     val uniqueTopics = mutableSetOf<String>()
 
                     while (resultSet.next()) {
@@ -452,7 +452,6 @@ class MessageStorePostgres(
                         }
                     }
                 }
-                connection.commit()
             }
         } catch (e: SQLException) {
             logger.severe("Error finding topics for pattern [$topicPattern]: ${e.message} [${Utils.getCurrentFunctionName()}]")
@@ -595,12 +594,7 @@ class MessageStorePostgres(
         
         try {
             db.connection?.let { connection ->
-                val sql = "DELETE FROM $tableName WHERE time < ?"
-                connection.prepareStatement(sql).use { preparedStatement ->
-                    preparedStatement.setTimestamp(1, Timestamp.from(olderThan))
-                    deletedCount = preparedStatement.executeUpdate()
-                }
-                connection.commit()
+                deletedCount = dialect.deleteRows(connection, tableName, "topic", "time < ?") { it.setTimestamp(1, Timestamp.from(olderThan)) }
             }
         } catch (e: SQLException) {
             logger.severe("Error purging old messages from [$name]: ${e.message}")

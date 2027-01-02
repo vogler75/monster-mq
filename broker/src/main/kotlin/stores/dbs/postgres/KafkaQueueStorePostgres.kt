@@ -2,7 +2,6 @@ package at.rocworks.stores.postgres
 
 import at.rocworks.Utils
 import at.rocworks.data.BrokerMessage
-import at.rocworks.stores.DatabaseConnection
 import at.rocworks.stores.IKafkaQueueStore
 import at.rocworks.stores.KafkaConsumerGroup
 import io.vertx.core.AbstractVerticle
@@ -18,14 +17,15 @@ class KafkaQueueStorePostgres(
     private val username: String,
     private val password: String,
     private val schema: String? = null,
-    private val tableNameSuffix: String = ""
+    private val tableNameSuffix: String = "",
+    private val dialect: PostgresDialect = PostgresDialect.PostgreSQL
 ) : AbstractVerticle(), IKafkaQueueStore {
     private val logger = Utils.getLogger(this::class.java)
 
     private val queueTable = if (tableNameSuffix.isEmpty()) "kafka_queue" else "kafka_queue_$tableNameSuffix"
     private val offsetTable = if (tableNameSuffix.isEmpty()) "kafka_offsets" else "kafka_offsets_$tableNameSuffix"
 
-    private val db = object : DatabaseConnection(logger, url, username, password) {
+    private val db = object : PostgresConnection(logger, url, username, password, dialect) {
         override fun init(connection: Connection): Future<Void> {
             val promise = Promise.promise<Void>()
             try {
@@ -95,9 +95,9 @@ class KafkaQueueStorePostgres(
             """.trimIndent()
 
             try {
-                db.connection?.let { connection ->
+                db.connection?.let { connection -> dialect.writeMessages(connection, messages, false, logger) { part, _ ->
                     connection.prepareStatement(sql).use { ps ->
-                        messages.forEach { message ->
+                        part.forEach { message ->
                             ps.setString(1, message.topicName)
                             ps.setBytes(2, message.payload)
                             ps.setInt(3, message.qosLevel)
@@ -109,7 +109,7 @@ class KafkaQueueStorePostgres(
                         ps.executeBatch()
                     }
                     connection.commit()
-                } ?: throw SQLException("No database connection available")
+                } } ?: throw SQLException("No database connection available")
             } catch (e: SQLException) {
                 try { db.connection?.rollback() } catch (_: SQLException) {}
                 logger.warning("Error enqueuing Kafka messages: ${e.message}")
@@ -211,7 +211,7 @@ class KafkaQueueStorePostgres(
             """.trimIndent()
 
             try {
-                db.connection?.let { connection ->
+                db.connection?.let { connection -> dialect.transaction(connection) {
                     connection.prepareStatement(sql).use { ps ->
                         ps.setString(1, groupId)
                         ps.setString(2, topic)
@@ -220,7 +220,7 @@ class KafkaQueueStorePostgres(
                         ps.executeUpdate()
                     }
                     connection.commit()
-                } ?: throw SQLException("No database connection available")
+                } } ?: throw SQLException("No database connection available")
             } catch (e: SQLException) {
                 try { db.connection?.rollback() } catch (_: SQLException) {}
                 logger.warning("Error committing offset: ${e.message}")
@@ -296,15 +296,9 @@ class KafkaQueueStorePostgres(
 
     override fun pruneExpired(olderThanMs: Long): Future<Int> {
         return vertx.executeBlocking(java.util.concurrent.Callable<Int> {
-            val sql = "DELETE FROM $queueTable WHERE creation_time < ?"
             try {
                 db.connection?.let { connection ->
-                    connection.prepareStatement(sql).use { ps ->
-                        ps.setLong(1, olderThanMs)
-                        val count = ps.executeUpdate()
-                        connection.commit()
-                        count
-                    }
+                    dialect.deleteRows(connection, queueTable, "offset_id", "creation_time < ?") { it.setLong(1, olderThanMs) }
                 } ?: throw SQLException("No database connection available")
             } catch (e: SQLException) {
                 try { db.connection?.rollback() } catch (_: SQLException) {}
@@ -375,14 +369,14 @@ class KafkaQueueStorePostgres(
         return vertx.executeBlocking(java.util.concurrent.Callable<Boolean> {
             val sql = "DELETE FROM $offsetTable WHERE group_id = ?"
             try {
-                db.connection?.let { connection ->
+                db.connection?.let { connection -> dialect.transaction(connection) {
                     connection.prepareStatement(sql).use { ps ->
                         ps.setString(1, groupId)
                         val affected = ps.executeUpdate()
                         connection.commit()
                         affected > 0
                     }
-                } ?: throw SQLException("No database connection available")
+                } } ?: throw SQLException("No database connection available")
             } catch (e: SQLException) {
                 try { db.connection?.rollback() } catch (_: SQLException) {}
                 logger.warning("Error deleting consumer group from Postgres: ${e.message}")

@@ -27,16 +27,24 @@ abstract class DatabaseConnection(
     private var isConnected = false
     private var periodicTimerId: Long? = null
     private var retryTimerId: Long? = null
+    private val startLock = Any()
+    private var pendingStart: Promise<Void>? = null
     protected var vertxInstance: Vertx? = null
 
     fun start(vertx: Vertx, startPromise: Promise<Void>) {
         this.vertxInstance = vertx
-        this.isStopped = false
+        synchronized(startLock) {
+            this.isStopped = false
+            pendingStart = startPromise
+        }
         connect(vertx, startPromise)
     }
 
     fun stop(): Future<Void> {
-        isStopped = true
+        val startPromise = synchronized(startLock) {
+            isStopped = true
+            pendingStart.also { pendingStart = null }
+        }
         isConnected = false
         vertxInstance?.let { v ->
             periodicTimerId?.let { id -> v.cancelTimer(id) }
@@ -52,6 +60,8 @@ abstract class DatabaseConnection(
             }
             connection = null
         }
+        // Without an answer, the deployment of a store that is still connecting would never end and keep its threads
+        startPromise?.tryFail("Database connection is stopped")
         return Future.succeededFuture()
     }
 
@@ -125,6 +135,11 @@ abstract class DatabaseConnection(
             val newConn = DriverManager.getConnection(finalUrl, username, password)
             if (newConn != null) {
                 synchronized(connectionLock) {
+                    if (isStopped) { // While it was connecting
+                        newConn.close()
+                        promise.fail("Database connection is stopped")
+                        return promise.future()
+                    }
                     this.connection = newConn
                 }
                 if (disconnectedLogged) {
@@ -160,7 +175,7 @@ abstract class DatabaseConnection(
         synchronized(connectionLock) {
             if (connection != null && !connection!!.isClosed) {
                 try {
-                    val valid = connection!!.isValid(3)
+                    val valid = isUsable(connection!!)
                     isConnected = valid
                     return valid
                 } catch (e: Exception) {
@@ -198,6 +213,9 @@ abstract class DatabaseConnection(
             connect(vertx, promise)
         }
     }
+
+    /** Otherwise the health check opens another connection */
+    protected open fun isUsable(connection: Connection): Boolean = connection.isValid(3)
 
     abstract fun init(connection: Connection): Future<Void>
 }

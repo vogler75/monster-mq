@@ -60,7 +60,7 @@ overrides the discovery settings afterward. See the repository's
   not migrated. Client IDs and session-expiry/clean-start settings determine
   whether the stored session is resumed. A client can continue its session on
   another broker without subscribing again.
-- With the queue store `POSTGRES` or `MONGODB`, the broker that receives a QoS 1
+- With the queue store `POSTGRES`, `MONSTERDB` or `MONGODB`, the broker that receives a QoS 1
   or 2 message queues it for the persistent sessions of all brokers. Messages are
   therefore kept while a client moves and after the broker it was connected to
   has failed. Upgrade all brokers of a cluster: next to an older one, a message
@@ -88,7 +88,7 @@ is committed to the queue store for all persistent sessions that need it. An
 acknowledged message is therefore not lost when a broker fails. If no persistent
 session needs the message, the broker acknowledges it at once.
 
-- With the queue store `POSTGRES` or `MONGODB`, this covers the sessions of all
+- With the queue store `POSTGRES`, `MONSTERDB` or `MONGODB`, this covers the sessions of all
   brokers. With `SQLITE`, every broker queues only for its own clients. The
   acknowledgement then covers only the sessions of the broker that received the
   message. A `MEMORY` queue is lost with its broker.
@@ -119,7 +119,7 @@ session needs the message, the broker acknowledges it at once.
 - If the database can never accept a message for a session, the broker writes an error
   to the log and leaves it out for this session, so that the other messages do not
   wait forever. Examples are a very long client ID with PostgreSQL, or a message of
-  more than about 16 MB with MongoDB. The publisher still gets the acknowledgement.
+  more than about 16 MB with MongoDB or MonsterDB. The publisher still gets the acknowledgement.
 
 Not covered are:
 

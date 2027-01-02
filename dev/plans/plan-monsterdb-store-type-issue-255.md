@@ -1,6 +1,6 @@
 # Store type MONSTERDB
 
-**Status:** proposed, not in work. Tracked in [#255](https://github.com/vogler75/monster-mq/issues/255).
+**Status:** implemented in Core (steps 1 and 2). MonsterMQ Edge (step 3) and the additions in MonsterDB (step 4) are open. The GraphQL change was approved on 2027-01-02 for Core. Tracked in [#255](https://github.com/vogler75/monster-mq/issues/255).
 
 **Goal:** MonsterMQ gets a store type `MONSTERDB` that writes archives and metrics to [MonsterDB](https://github.com/vogler75/monster-db) as time series. All other stores reuse the PostgreSQL classes.
 
@@ -25,7 +25,7 @@ MonsterDB speaks the PostgreSQL protocol, so the store type `POSTGRES` already w
 | Purge of half the data | 2,931 ms | 644 ms |
 | Added memory | 129 MB, grows with every message | 77 MB, can be limited |
 
-`POSTGRES` should not detect MonsterDB and switch silently. The table layout would then depend on the server behind the URL. A warning in the log is enough.
+`POSTGRES` should not detect MonsterDB and switch silently. The table layout would then depend on the server behind the URL. There is no warning in the log either.
 
 ## Design
 
@@ -61,7 +61,8 @@ A time series with the tags `metric_type` and `identifier`, and the same rules f
 
 - Share the SQL of the PostgreSQL classes through a small dialect object. Do not copy the classes.
 - **Device configuration:** plain `ALTER TABLE` statements instead of the `DO` block.
-- **Conflicts:** retry on `40001`. Never retry automatically when the outcome of a commit is unknown.
+- **Conflicts:** retry on `40001`. Never retry automatically when the outcome of a commit is unknown, except for time series. If MonsterDB says that the changes are stored on one node, the queue does not write them again, but acknowledges them only after a later commit that both nodes have.
+- **Queue writes:** MonsterDB has no savepoints. A batch that is too large for one commit is halved, each part is a transaction of its own, and a repetition leaves out the parts that are stored. Only data errors (class 22) and `54000` for a single message above 8 MiB are final. All other errors are repeated.
 - **Row counts:** set `monsterdb.conflict_counts` to `lower`, because the broker ignores the counts of its deletes.
 - **Schema:** reject the setting `Schema`, because MonsterDB has no `CREATE SCHEMA`.
 
@@ -69,7 +70,7 @@ A time series with the tags `metric_type` and `identifier`, and the same rules f
 
 - A section `MonsterDB` with `Url`, `User` and `Pass`. An archive in MonsterDB can then run next to sessions in PostgreSQL or SQLite.
 - `MONSTERDB` in every place that offers a store type: default, session, queue, retained, configuration, archive, last value, metrics and user stores, Kafka queue, agent chat memory and saved database connections. This also includes `yaml-json-schema.json`, the GraphQL enums and the dashboard.
-- The GraphQL change needs approval before the implementation, see [AGENTS.md](../../AGENTS.md).
+- The GraphQL change was approved on 2027-01-02, for Core only.
 
 The QuestDB archive is the closest example in the code: an archive destination that uses the PostgreSQL protocol and has a section of its own.
 
@@ -77,18 +78,19 @@ The QuestDB archive is the closest example in the code: an archive destination t
 
 ### 1. Archive and metrics
 
-- [ ] `MessageArchiveType.MONSTERDB` and `MetricsStoreType.MONSTERDB` with the time series above
-- [ ] Section `MonsterDB`, saved database connections, YAML schema, GraphQL and dashboard
-- [ ] Create the archive table before `MessageHandler` gets the archive group. Otherwise a group that is enabled at runtime can archive nothing until the next start. This also affects `POSTGRES`.
-- [ ] Deploy `SQLiteVerticle` for `ConfigStoreType: SQLITE`. Startup fails today unless the session, queue or retained store also uses SQLite, which affects exactly this mixed setup.
+- [x] `MessageArchiveType.MONSTERDB` and `MetricsStoreType.MONSTERDB` with the time series above
+- [x] Section `MonsterDB`, saved database connections, YAML schema and GraphQL
+- [ ] Dashboard, in its own repository
+- [x] Create the archive table before `MessageHandler` gets the archive group. Otherwise a group that is enabled at runtime can archive nothing until the next start. This also affects `POSTGRES`.
+- [x] Deploy `SQLiteVerticle` for `ConfigStoreType: SQLITE`. Startup fails today unless the session, queue or retained store also uses SQLite, which affects exactly this mixed setup.
 
 This step has the largest benefit and the lowest risk, because sessions and queues stay where they are.
 
 ### 2. Remaining stores
 
-- [ ] Dialect object for the PostgreSQL classes
-- [ ] Device configuration, data catalog, sessions, queue, retained messages, users, archive configuration, Kafka queue and agent chat memory
-- [ ] Reconnect when the connected node has become read-only. After a planned switch of an active/passive pair, the broker stayed on the old node and delivery stopped until the connection was closed.
+- [x] Dialect object for the PostgreSQL classes
+- [x] Device configuration, data catalog, sessions, queue, retained messages, users, archive configuration, Kafka queue and agent chat memory
+- [x] Reconnect when the connected node has become read-only. After a planned switch of an active/passive pair, the broker stayed on the old node and delivery stopped until the connection was closed.
 
 ### 3. MonsterMQ Edge
 
@@ -106,6 +108,8 @@ This step has the largest benefit and the lowest risk, because sessions and queu
 3. A broker with `MONSTERDB` for all stores and an empty database starts twice without errors, once to create the tables and once with existing ones.
 4. The cluster tests for session moves, broker failure and database restart lose no message.
 5. Speed and memory are measured with release builds, against PostgreSQL on the same machine.
+
+State: 1, 3 and 4 are done, 4 with one MonsterDB node and two brokers. 2 and 5 are open. A planned switch of an active/passive pair, and a pair with `require_two_copies` whose passive node stops answering, were also tested with a running broker. No queued message was lost or stored twice.
 
 ## Not part of this plan: Kafka-like queue
 

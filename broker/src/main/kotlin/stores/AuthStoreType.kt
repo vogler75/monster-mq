@@ -4,5 +4,6 @@ enum class StoreType {
     POSTGRES,
     SQLITE,
     CRATEDB,
-    MONGODB
+    MONGODB,
+    MONSTERDB
 }

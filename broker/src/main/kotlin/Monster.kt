@@ -26,6 +26,7 @@ import at.rocworks.stores.mongodb.MessageStoreMongoDB
 import at.rocworks.stores.mongodb.MongoClientPool
 import at.rocworks.stores.mongodb.QueueStoreMongoDB
 import at.rocworks.stores.mongodb.SessionStoreMongoDB
+import at.rocworks.stores.monsterdb.MonsterDB
 import at.rocworks.stores.postgres.MessageStorePostgres
 import at.rocworks.stores.postgres.QueueStorePostgres
 import at.rocworks.stores.postgres.SessionStorePostgres
@@ -192,6 +193,21 @@ class Monster(args: Array<String>) {
             if (sessionStoreType != null && sessionStoreType != "MEMORY") return sessionStoreType
 
             return "SQLITE"
+        }
+
+        /** The settings that select MonsterDB for a store. Archive groups are checked when they start. */
+        internal fun storesInMonsterDB(config: JsonObject): List<String> {
+            // A section without entries is null
+            val metrics = config.getJsonObject("Metrics") ?: JsonObject()
+            val metricsType = metrics.getString("StoreType") ?: config.getJsonObject("MetricsStore")?.getString("Type") ?: getStoreType(config)
+            return listOfNotNull(
+                "SessionStoreType" to getSessionStoreType(config),
+                "QueueStoreType" to getQueueStoreType(config),
+                "RetainedStoreType" to getRetainedStoreType(config),
+                "ConfigStoreType" to getStoreTypeWithDefault(config, "ConfigStoreType", "SQLITE"),
+                "UserManagement.StoreType" to (config.getJsonObject("UserManagement")?.getString("StoreType") ?: getStoreType(config)),
+                ("Metrics.StoreType" to metricsType).takeIf { metrics.getBoolean("Enabled", true) }
+            ).filter { it.second.equals("MONSTERDB", ignoreCase = true) }.map { it.first }
         }
 
         fun isClustered() = getInstance().isClustered
@@ -860,6 +876,12 @@ MORE INFO:
                     sqliteConfig.enableWAL = sqlite.getBoolean("EnableWAL", true)
                 }
 
+                val monsterDbStores = storesInMonsterDB(configJson)
+                if (monsterDbStores.isNotEmpty()) MonsterDB.configError(configJson.getJsonObject("MonsterDB"))?.let {
+                    logger.severe("$it. MONSTERDB is configured for: ${monsterDbStores.joinToString(", ")}")
+                    exitProcess(1)
+                }
+
                 // Validate SQLite directory if SQLite is used for any store
                 validateSQLiteDirectory(configJson)
 
@@ -1208,7 +1230,11 @@ MORE INFO:
         vertx.eventBus().registerDefaultCodec(BulkClientMessage::class.java, BulkClientMessageCodec())
         vertx.eventBus().registerDefaultCodec(BulkNodeMessage::class.java, BulkNodeMessageCodec())
 
-        getSessionStore(vertx).compose { sessionStore ->
+        // Always, because any store can use SQLite, also an archive group that is added later.
+        // It does not open a file before a store needs it.
+        ensureSQLiteVerticleDeployed(vertx).compose {
+            getSessionStore(vertx)
+        }.compose { sessionStore ->
             getQueueStore(vertx).map { queueStore -> Pair(sessionStore, queueStore) }
         }.onSuccess { (sessionStore, queueStore) ->
             // Message bus
@@ -1473,7 +1499,7 @@ MORE INFO:
                         }
 
                         if (explicitMetricsStoreType != null &&
-                            storeType !in setOf(MetricsStoreType.MEMORY, MetricsStoreType.NONE)) {
+                            storeType !in setOf(MetricsStoreType.MEMORY, MetricsStoreType.NONE, MetricsStoreType.MONSTERDB)) {
                             val brokerStoreType = getStoreType(configJson).uppercase()
                             if (storeType.name != brokerStoreType) {
                                 throw IllegalArgumentException("Metrics.StoreType $storeType must match configured broker StoreType $brokerStoreType")
@@ -2030,6 +2056,10 @@ MORE INFO:
                 SessionStoreType.POSTGRES -> {
                     SessionStorePostgres(postgresConfig.url, postgresConfig.user, postgresConfig.pass, postgresConfig.schema)
                 }
+                SessionStoreType.MONSTERDB -> {
+                    val access = MonsterDB.access(configJson)
+                    SessionStorePostgres(access.url, access.user, access.password, dialect = MonsterDB)
+                }
                 SessionStoreType.MONGODB -> {
                     SessionStoreMongoDB(mongoDbConfig.url, mongoDbConfig.database)
                 }
@@ -2086,6 +2116,10 @@ MORE INFO:
                     postgresConfig.schema,
                     vtSeconds
                 )
+                QueueStoreType.MONSTERDB -> {
+                    val access = MonsterDB.access(configJson)
+                    QueueStorePostgres(access.url, access.user, access.password, null, vtSeconds, MonsterDB)
+                }
                 QueueStoreType.MONGODB -> QueueStoreMongoDB(
                     mongoDbConfig.url,
                     mongoDbConfig.database,
@@ -2163,6 +2197,13 @@ MORE INFO:
                 ensureSQLiteVerticleDeployed(vertx).compose { _ ->
                     vertx.deployVerticle(store, options)
                 }.onSuccess { promise.complete() }.onFailure { promise.fail(it) }
+                store
+            }
+            MessageStoreType.MONSTERDB -> {
+                val access = MonsterDB.access(configJson)
+                val store = MessageStorePostgres(name, access.url, access.user, access.password, dialect = MonsterDB)
+                val options: DeploymentOptions = DeploymentOptions().setThreadingModel(ThreadingModel.WORKER)
+                vertx.deployVerticle(store, options).onSuccess { promise.complete() }.onFailure { promise.fail(it) }
                 store
             }
             MessageStoreType.WINCCOA -> {

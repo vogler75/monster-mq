@@ -1,10 +1,11 @@
 package at.rocworks.stores
 
-import at.rocworks.Const
 import at.rocworks.stores.postgres.ArchiveConfigStorePostgres
 import at.rocworks.stores.mongodb.ArchiveConfigStoreMongoDB
 import at.rocworks.stores.cratedb.ArchiveConfigStoreCrateDB
+import at.rocworks.stores.monsterdb.MonsterDB
 import at.rocworks.stores.sqlite.ArchiveConfigStoreSQLite
+import at.rocworks.stores.sqlite.SQLiteDatabasePath
 import io.vertx.core.json.JsonObject
 
 object ArchiveConfigStoreFactory {
@@ -26,6 +27,10 @@ object ArchiveConfigStoreFactory {
                 } else {
                     null
                 }
+            }
+            "MONSTERDB" -> {
+                val access = MonsterDB.access(config)
+                ArchiveConfigStorePostgres(access.url, access.user, access.password, dialect = MonsterDB)
             }
             "MONGODB" -> {
                 val mongoConfig = config.getJsonObject("MongoDB")
@@ -57,14 +62,8 @@ object ArchiveConfigStoreFactory {
                 }
             }
             "SQLITE" -> {
-                val sqliteConfig = config.getJsonObject("SQLite")
-                if (sqliteConfig != null) {
-                    val directory = sqliteConfig.getString("Path", Const.SQLITE_DEFAULT_PATH)
-                    val dbPath = "$directory/monstermq.db"
-                    ArchiveConfigStoreSQLite(dbPath)
-                } else {
-                    null
-                }
+                val dbPath = "${SQLiteDatabasePath.directory(config)}/monstermq.db"
+                ArchiveConfigStoreSQLite(dbPath)
             }
             else -> null
         }

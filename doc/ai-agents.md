@@ -44,7 +44,7 @@ Agents are configured via the GraphQL API or dashboard. Key fields and runtime d
 | `cronPrompt` | String | null | Custom prompt for scheduled executions (CRON trigger) |
 | `outputTopics` | List | `[]` | Where responses are published (default: `a2a/v1/{org}/{site}/agents/{name}/response`) |
 | `stateEnabled` | Boolean | `true` | Keep the conversation memory across triggers and tasks. `false` starts every task with an empty memory (tasks with a `sessionId` always keep theirs) |
-| `persistMemory` | Boolean | `false` | Store chat memory in the configured database (`DefaultStoreType`: SQLite, Postgres, MongoDB) so it survives restarts; otherwise it is kept in memory |
+| `persistMemory` | Boolean | `false` | Store chat memory in the configured database (`DefaultStoreType`: SQLite, Postgres, MonsterDB, MongoDB) so it survives restarts; otherwise it is kept in memory |
 | `streamingEnabled` | Boolean | `false` | Stream the answer token by token (see [Streaming](#streaming)) |
 | `maxCallDepth` | Int | `5` | Max nesting depth of agent-to-agent invocations; deeper calls and call cycles are rejected |
 | `allowedPublishTopics` | List | `[]` | Topic filters `publishMessage` may publish to (empty = all) |

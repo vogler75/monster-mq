@@ -3,6 +3,7 @@ package at.rocworks.stores
 import at.rocworks.Monster
 import at.rocworks.Utils
 import at.rocworks.stores.sqlite.KafkaQueueStoreSQLite
+import at.rocworks.stores.monsterdb.MonsterDB
 import at.rocworks.stores.postgres.KafkaQueueStorePostgres
 import at.rocworks.stores.mongodb.KafkaQueueStoreMongoDB
 import io.vertx.core.Future
@@ -24,6 +25,7 @@ object KafkaQueueStoreFactory {
         val archiveHandler = Monster.getArchiveHandler()
         val configStore = archiveHandler?.getConfigStore()
         
+        // A saved connection can have the name MonsterDB, so it comes before the section of the configuration
         val connectionFuture = if (configStore != null && storeType.isNotBlank() && 
             storeTypeUpper != "MEMORY" && storeTypeUpper != "SQLITE" && 
             storeTypeUpper != "POSTGRES" && storeTypeUpper != "MONGODB" && storeTypeUpper != "CRATEDB") {
@@ -60,6 +62,12 @@ object KafkaQueueStoreFactory {
                         logger.warning("QuestDB is not supported for Kafka queue store, falling back to SQLite Memory")
                         KafkaQueueStoreSQLite("file::memory:?cache=shared", tableNameSuffix)
                     }
+                    DatabaseConnectionType.MONSTERDB -> {
+                        if (!connection.schema.isNullOrBlank()) {
+                            return@compose Future.failedFuture("Database connection '${connection.name}': ${MonsterDB.SCHEMA_ERROR}")
+                        }
+                        KafkaQueueStorePostgres(connection.url, connection.username ?: "", connection.password ?: "", null, tableNameSuffix, MonsterDB)
+                    }
                 }
             } else {
                 when (storeTypeUpper) {
@@ -70,6 +78,10 @@ object KafkaQueueStoreFactory {
                         val pass = pg.getString("Pass") ?: pg.getString("Password", "postgres")
                         val schema = pg.getString("Schema", "public")
                         KafkaQueueStorePostgres(url, user, pass, schema, tableNameSuffix)
+                    }
+                    "MONSTERDB" -> {
+                        val access = MonsterDB.access(configJson)
+                        KafkaQueueStorePostgres(access.url, access.user, access.password, null, tableNameSuffix, MonsterDB)
                     }
                     "MONGODB" -> {
                         val mongo = configJson.getJsonObject("MongoDB", JsonObject())
@@ -114,6 +126,7 @@ object KafkaQueueStoreFactory {
             val qType = explicitQueue.uppercase()
             if (qType.contains("POSTGRES")) return "POSTGRES"
             if (qType.contains("MONGO")) return "MONGODB"
+            if (qType == "MONSTERDB") return "MONSTERDB"
             if (qType.contains("SQLITE")) return "SQLITE"
             if (qType.contains("MEMORY")) return "MEMORY"
         }
@@ -123,6 +136,7 @@ object KafkaQueueStoreFactory {
             val dType = defaultStore.uppercase()
             if (dType.contains("POSTGRES")) return "POSTGRES"
             if (dType.contains("MONGO")) return "MONGODB"
+            if (dType == "MONSTERDB") return "MONSTERDB"
             if (dType.contains("SQLITE")) return "SQLITE"
             if (dType.contains("MEMORY")) return "MEMORY"
         }
@@ -132,6 +146,7 @@ object KafkaQueueStoreFactory {
             val sType = sessionStore.uppercase()
             if (sType.contains("POSTGRES")) return "POSTGRES"
             if (sType.contains("MONGO")) return "MONGODB"
+            if (sType == "MONSTERDB") return "MONSTERDB"
             if (sType.contains("SQLITE")) return "SQLITE"
             if (sType.contains("MEMORY")) return "MEMORY"
         }
@@ -141,6 +156,7 @@ object KafkaQueueStoreFactory {
             val gType = generalStore.uppercase()
             if (gType.contains("POSTGRES")) return "POSTGRES"
             if (gType.contains("MONGO")) return "MONGODB"
+            if (gType == "MONSTERDB") return "MONSTERDB"
             if (gType.contains("SQLITE")) return "SQLITE"
             if (gType.contains("MEMORY")) return "MEMORY"
         }

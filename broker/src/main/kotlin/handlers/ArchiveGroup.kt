@@ -1,6 +1,5 @@
 package at.rocworks.handlers
 
-import at.rocworks.Const
 import at.rocworks.Monster
 import at.rocworks.Utils
 import at.rocworks.data.BrokerMessage
@@ -19,11 +18,14 @@ import at.rocworks.stores.cratedb.MessageArchiveCrateDB
 import at.rocworks.stores.cratedb.MessageStoreCrateDB
 import at.rocworks.stores.mongodb.MessageArchiveMongoDB
 import at.rocworks.stores.mongodb.MessageStoreMongoDB
+import at.rocworks.stores.monsterdb.MessageArchiveMonsterDB
+import at.rocworks.stores.monsterdb.MonsterDB
 import at.rocworks.stores.postgres.MessageArchivePostgres
 import at.rocworks.stores.postgres.MessageStorePostgres
 import at.rocworks.stores.questdb.MessageArchiveQuestDB
 import at.rocworks.stores.sqlite.MessageArchiveSQLite
 import at.rocworks.stores.sqlite.MessageStoreSQLite
+import at.rocworks.stores.sqlite.SQLiteDatabasePath
 import io.vertx.core.AbstractVerticle
 import io.vertx.core.DeploymentOptions
 import io.vertx.core.Future
@@ -33,6 +35,7 @@ import io.vertx.core.json.JsonObject
 import kotlinx.coroutines.runBlocking
 import java.time.Instant
 import java.util.concurrent.Callable
+import java.util.concurrent.atomic.AtomicInteger
 
 class ArchiveGroup(
     val name: String,
@@ -63,15 +66,32 @@ class ArchiveGroup(
     private val logger = Utils.getLogger(this::class.java, name)
     val filterTree: TopicTree<Boolean, Boolean> = TopicTree()
 
+    @Volatile
     var lastValStore: IMessageStore? = null
         private set
+    @Volatile
     var archiveStore: IMessageArchive? = null
         private set
+
+    // True if messages go to an archive, also while it is not ready yet
+    @Volatile
+    var hasArchive = false
+        private set
+
+    // True if messages can be written to the archive: it is connected and its table was created
+    @Volatile
+    var isArchiveReady = false
+        private set
+    private val archiveLock = Any()
+
+    // With a number, because threads of an earlier start of this group can still be blocked
+    private val workerPoolName = "archive-group-$name-${workerPoolNumber.incrementAndGet()}"
 
     private val timers = mutableListOf<Long>()
 
     // Track child verticle deployments so we can properly clean them up
     private val childDeployments = mutableListOf<String>()
+    @Volatile
     private var isStopping = false
 
     init {
@@ -79,7 +99,7 @@ class ArchiveGroup(
     }
 
     private fun waitForTableReady(
-        storeOrArchive: Any,
+        store: IMessageStore,
         name: String,
         maxWaitSeconds: Int = 300,
         pollIntervalMs: Long = 1000
@@ -97,13 +117,7 @@ class ArchiveGroup(
 
             try {
                 // Check if table exists using runBlocking to bridge suspend and blocking contexts
-                val exists = runBlocking {
-                    when (storeOrArchive) {
-                        is IMessageStore -> storeOrArchive.tableExists()
-                        is IMessageArchive -> storeOrArchive.tableExists()
-                        else -> false
-                    }
-                }
+                val exists = runBlocking { store.tableExists() }
 
                 if (exists) {
                     logger.info("Table for [$name] is ready")
@@ -129,32 +143,61 @@ class ArchiveGroup(
         return false
     }
 
+    /**
+     * For the group and its database stores. They have their own threads, because an unreachable database can block
+     * four of them for a long time, and the broker must not run out of worker threads.
+     */
+    fun deploymentOptions(): DeploymentOptions = DeploymentOptions()
+        .setThreadingModel(ThreadingModel.WORKER)
+        .setWorkerPoolName(workerPoolName)
+        .setWorkerPoolSize(5)
+
     override fun start(startPromise: Promise<Void>) {
         logger.info("Starting ArchiveGroup [$name] - deploying stores and waiting for LastValueStore")
 
         // Deploy stores and wait for critical ones to complete before reporting success
         vertx.runOnContext {
+            var isStarted = false
+            fun completeStart() {
+                isStarted = true
+                // The archive is started in background, but it must be known before the group gets its first message
+                createMessageArchive(archiveType, "${name}Archive") { archiveReady ->
+                    isArchiveReady = true
+                    if (archiveReady) {
+                        // Start retention scheduling for Archive store now that it's ready
+                        startArchiveRetentionScheduling()
+                    }
+                }
+                startPromise.complete()
+            }
+
+            // The start of the broker must not wait for an unreachable database
+            val timerId = vertx.setTimer(LAST_VALUE_STORE_TIMEOUT_MS) {
+                logger.warning("ArchiveGroup [$name] started without LastValueStore - it is still not ready and continues in background")
+                completeStart()
+            }
             createMessageStore(lastValType, "${name}Lastval") { storeReady ->
+                vertx.cancelTimer(timerId)
                 if (storeReady) {
                     logger.info("ArchiveGroup [$name] started successfully - LastValueStore is ready")
 
                     // LastVal store uses automatic LRU eviction, no scheduling needed
 
-                    startPromise.complete()
-
-                    // Start archive store in background (less critical for immediate functionality)
-                    createMessageArchive(archiveType, "${name}Archive") { archiveReady ->
-                        if (archiveReady) {
-                            // Start retention scheduling for Archive store now that it's ready
-                            startArchiveRetentionScheduling()
-                        }
-                    }
-                } else {
+                    if (!isStarted) completeStart()
+                } else if (!isStarted) {
                     logger.severe("ArchiveGroup [$name] failed to start - LastValueStore initialization failed")
                     startPromise.fail("Failed to initialize LastValueStore")
+                } else if (!isStopping) {
+                    logger.severe("ArchiveGroup [$name] is running, but its LastValueStore initialization failed")
                 }
             }
         }
+    }
+
+    /** Writes the messages to the archive. Throws if the archive did not take them. */
+    fun writeToArchive(messages: List<BrokerMessage>) {
+        val archive = archiveStore.takeIf { isArchiveReady } ?: throw IllegalStateException("The archive is not ready")
+        synchronized(archiveLock) { archive.addHistory(messages) }
     }
 
     override fun stop(stopPromise: Promise<Void>) {
@@ -363,7 +406,7 @@ class ArchiveGroup(
                     }
                 }
             }
-            MessageStoreType.POSTGRES, MessageStoreType.CRATEDB, MessageStoreType.MONGODB, MessageStoreType.SQLITE -> {
+            MessageStoreType.POSTGRES, MessageStoreType.CRATEDB, MessageStoreType.MONGODB, MessageStoreType.SQLITE, MessageStoreType.MONSTERDB -> {
                 createDatabaseMessageStore(storeType, storeName) { success ->
                     callback(success)
                 }
@@ -408,12 +451,23 @@ class ArchiveGroup(
                     )
                 }
                 MessageStoreType.SQLITE -> {
-                    val sqlite = databaseConfig.getJsonObject("SQLite")
                     val archiveGroupName = storeName.removeSuffix("Lastval")
-                    val dbPath = "${sqlite.getString("Path", Const.SQLITE_DEFAULT_PATH)}/monstermq-${archiveGroupName}-lastval.db"
+                    val dbPath = "${SQLiteDatabasePath.directory(databaseConfig)}/monstermq-${archiveGroupName}-lastval.db"
                     MessageStoreSQLite(
                         storeName,
                         dbPath
+                    )
+                }
+                MessageStoreType.MONSTERDB -> {
+                    val monsterdb = databaseConfig.getJsonObject("MonsterDB")
+                    MessageStorePostgres(
+                        storeName,
+                        monsterdb.getString("Url").let { if (lastValReadOnly) MonsterDB.readOnlyUrl(it) else it },
+                        monsterdb.getString("User", ""),
+                        monsterdb.getString("Pass", ""),
+                        null,
+                        payloadFormat,
+                        MonsterDB
                     )
                 }
                 else -> {
@@ -422,8 +476,7 @@ class ArchiveGroup(
                 }
             }
             lastValStore = store
-            val options = DeploymentOptions().setThreadingModel(ThreadingModel.WORKER)
-            vertx.deployVerticle(store, options).onComplete { result ->
+            vertx.deployVerticle(store, deploymentOptions()).onComplete { result ->
                 if (result.succeeded()) {
                     if (!isStopping) {
                         childDeployments.add(result.result())
@@ -493,10 +546,11 @@ class ArchiveGroup(
         when (archiveType) {
             MessageArchiveType.NONE -> {
                 archiveStore = MessageArchiveNone
+                hasArchive = true
                 logger.info("MessageArchive [$archiveName] set to NONE")
                 callback(true)
             }
-            MessageArchiveType.POSTGRES, MessageArchiveType.CRATEDB, MessageArchiveType.QUESTDB, MessageArchiveType.MONGODB, MessageArchiveType.SQLITE -> {
+            MessageArchiveType.POSTGRES, MessageArchiveType.CRATEDB, MessageArchiveType.QUESTDB, MessageArchiveType.MONGODB, MessageArchiveType.SQLITE, MessageArchiveType.MONSTERDB -> {
                 createDatabaseMessageArchive(archiveType, archiveName) { success ->
                     callback(success)
                 }
@@ -508,7 +562,7 @@ class ArchiveGroup(
         }
     }
 
-    private fun createDatabaseMessageArchive(archiveType: MessageArchiveType, archiveName: String, callback: (Boolean) -> Unit) {
+    private fun createDatabaseMessageArchive(archiveType: MessageArchiveType, archiveName: String, attempt: Int = 0, callback: (Boolean) -> Unit) {
         try {
             val archive = when (archiveType) {
                 MessageArchiveType.POSTGRES -> {
@@ -551,12 +605,21 @@ class ArchiveGroup(
                     )
                 }
                 MessageArchiveType.SQLITE -> {
-                    val sqlite = databaseConfig.getJsonObject("SQLite")
                     val archiveGroupName = archiveName.removeSuffix("Archive")
-                    val dbPath = "${sqlite.getString("Path", Const.SQLITE_DEFAULT_PATH)}/monstermq-${archiveGroupName}-archive.db"
+                    val dbPath = "${SQLiteDatabasePath.directory(databaseConfig)}/monstermq-${archiveGroupName}-archive.db"
                     MessageArchiveSQLite(
                         archiveName,
                         dbPath,
+                        payloadFormat
+                    )
+                }
+                MessageArchiveType.MONSTERDB -> {
+                    val monsterdb = databaseConfig.getJsonObject("MonsterDB")
+                    MessageArchiveMonsterDB(
+                        archiveName,
+                        monsterdb.getString("Url").let { if (archiveReadOnly) MonsterDB.readOnlyUrl(it) else it },
+                        monsterdb.getString("User", ""),
+                        monsterdb.getString("Pass", ""),
                         payloadFormat
                     )
                 }
@@ -566,47 +629,13 @@ class ArchiveGroup(
                 }
             }
             archiveStore = archive
-            val options = DeploymentOptions().setThreadingModel(ThreadingModel.WORKER)
-            vertx.deployVerticle(archive, options).onComplete { result ->
+            hasArchive = true
+            vertx.deployVerticle(archive, deploymentOptions()).onComplete { result ->
                 if (result.succeeded()) {
                     if (!isStopping) {
                         childDeployments.add(result.result())
                         logger.info("${archiveType.name} MessageArchive [$archiveName] deployed successfully")
-
-                        // Leader creates table, non-leader waits for it
-                        val leaderNodeId = HealthHandler.getLeaderNodeId(vertx)
-                        val currentNodeId = Monster.getClusterNodeId(vertx)
-                        val isLeader = leaderNodeId == currentNodeId
-
-                        if (isLeader) {
-                            logger.info("Leader node, initializing table for archive [$archiveName]")
-                            vertx.executeBlocking(Callable {
-                                runBlocking {
-                                    archive.createTable()
-                                }
-                            }).onComplete { createResult ->
-                                if (createResult.succeeded() && createResult.result()) {
-                                    logger.info("Table initialization completed for archive [$archiveName]")
-                                    callback(true)
-                                } else {
-                                    logger.warning("Failed to initialize table for archive [$archiveName]")
-                                    callback(false)
-                                }
-                            }
-                        } else {
-                            logger.info("Non-leader node, waiting for archive table [$archiveName] to be initialized by leader")
-                            vertx.executeBlocking(Callable {
-                                waitForTableReady(archive, archiveName, maxWaitSeconds = 300, pollIntervalMs = 1000)
-                            }).onComplete { waitResult ->
-                                if (waitResult.succeeded() && waitResult.result()) {
-                                    logger.info("Archive table [$archiveName] ready")
-                                    callback(true)
-                                } else {
-                                    logger.warning("Timeout or error waiting for archive table [$archiveName]")
-                                    callback(false)
-                                }
-                            }
-                        }
+                        initArchiveTable(archive, archiveName, callback = callback)
                     } else {
                         vertx.undeploy(result.result())
                         logger.info("${archiveType.name} MessageArchive [$archiveName] deployed but immediately undeployed due to stop")
@@ -616,7 +645,7 @@ class ArchiveGroup(
                 } else {
                     logger.warning("Failed to deploy ${archiveType.name} MessageArchive [$archiveName]: ${result.cause()?.message}")
                     archiveStore = null
-                    callback(false)
+                    retryArchive(attempt) { createDatabaseMessageArchive(archiveType, archiveName, it, callback) }
                 }
             }
         } catch (e: Exception) {
@@ -624,6 +653,43 @@ class ArchiveGroup(
             archiveStore = null
             callback(false)
         }
+    }
+
+    /** Leader creates table, non-leader waits for it. Goes on until the table exists, also if the leader changes. */
+    private fun initArchiveTable(archive: IMessageArchive, archiveName: String, attempt: Int = 0, callback: (Boolean) -> Unit) {
+        val isLeader = HealthHandler.getLeaderNodeId(vertx) == Monster.getClusterNodeId(vertx)
+        if (isLeader) {
+            logger.info("Leader node, initializing table for archive [$archiveName]")
+        } else {
+            logger.info("Non-leader node, waiting for archive table [$archiveName] to be initialized by leader")
+        }
+        vertx.executeBlocking(Callable {
+            // Not while messages are written: an error would roll them back too, the archive has only one connection
+            synchronized(archiveLock) {
+                runBlocking {
+                    val isCreated = isLeader && archive.createTable()
+                    Pair(isCreated, isCreated || archive.tableExists())
+                }
+            }
+        }, false).onComplete { result ->
+            if (isStopping) return@onComplete
+            val (isCreated, exists) = result.result() ?: Pair(false, false)
+            if (isCreated || (exists && !isLeader)) {
+                logger.info("Archive table [$archiveName] ready")
+                callback(true)
+            } else {
+                if (isLeader) logger.warning("Failed to initialize table for archive [$archiveName]")
+                // Write to an existing table without the right to create it. A table in another schema may not be found.
+                if (exists || attempt == 3) callback(false)
+                if (!exists) retryArchive(attempt) { initArchiveTable(archive, archiveName, it, callback) }
+            }
+        }
+    }
+
+    /** Tries again after 1, 2, 4 ... 256 seconds */
+    private fun retryArchive(attempt: Int, action: (Int) -> Unit) {
+        if (isStopping) return
+        vertx.setTimer(1000L shl minOf(attempt, 8)) { if (!isStopping) action(attempt + 1) }
     }
 
     private fun startArchiveRetentionScheduling() {
@@ -708,6 +774,9 @@ class ArchiveGroup(
 
 
     companion object {
+        private const val LAST_VALUE_STORE_TIMEOUT_MS = 5000L
+        private val workerPoolNumber = AtomicInteger()
+
         fun fromConfig(config: JsonObject, databaseConfig: JsonObject, isClustered: Boolean = false): ArchiveGroup {
             val name = config.getString("Name") ?: config.getString("name") ?: "ArchiveGroup"
             val topicFilter = (config.getJsonArray("TopicFilter") ?: config.getJsonArray("topicFilter"))?.map { it as String } ?: emptyList()
@@ -739,7 +808,7 @@ class ArchiveGroup(
                 throw IllegalArgumentException(
                     "Archive group '$name' uses MEMORY LastValType but LastValRetention '$lastValRetentionStr' is time-based. " +
                     "Memory store requires size-based retention (e.g., '50k' for 50,000 entries). " +
-                    "Use 'LastValRetention: \"50k\"' format instead, or switch to a persistent store (POSTGRES, CRATEDB, MONGODB, SQLITE)."
+                    "Use 'LastValRetention: \"50k\"' format instead, or switch to a persistent store (POSTGRES, CRATEDB, MONGODB, SQLITE, MONSTERDB)."
                 )
             } else {
                 null  // No retention configured, or time-based for non-memory stores
@@ -806,9 +875,13 @@ class ArchiveGroup(
                     }
                 }
                 MessageStoreType.SQLITE -> {
-                    val sqlite = databaseConfig.getJsonObject("SQLite")
-                    if (sqlite == null || sqlite.getString("Path").isNullOrEmpty()) {
-                        throw IllegalArgumentException("Archive group '$archiveName' cannot use SQLITE $storeTypeName: SQLite configuration (Path) not found or empty")
+                    if (SQLiteDatabasePath.directory(databaseConfig).isEmpty()) {
+                        throw IllegalArgumentException("Archive group '$archiveName' cannot use SQLITE $storeTypeName: SQLite configuration (Path) is empty")
+                    }
+                }
+                MessageStoreType.MONSTERDB -> {
+                    MonsterDB.configError(databaseConfig.getJsonObject("MonsterDB"))?.let {
+                        throw IllegalArgumentException("Archive group '$archiveName' cannot use MONSTERDB $storeTypeName: $it")
                     }
                 }
                 MessageStoreType.HAZELCAST -> {
@@ -850,9 +923,13 @@ class ArchiveGroup(
                     }
                 }
                 MessageArchiveType.SQLITE -> {
-                    val sqlite = databaseConfig.getJsonObject("SQLite")
-                    if (sqlite == null || sqlite.getString("Path").isNullOrEmpty()) {
-                        throw IllegalArgumentException("Archive group '$archiveName' cannot use SQLITE $storeTypeName: SQLite configuration (Path) not found or empty")
+                    if (SQLiteDatabasePath.directory(databaseConfig).isEmpty()) {
+                        throw IllegalArgumentException("Archive group '$archiveName' cannot use SQLITE $storeTypeName: SQLite configuration (Path) is empty")
+                    }
+                }
+                MessageArchiveType.MONSTERDB -> {
+                    MonsterDB.configError(databaseConfig.getJsonObject("MonsterDB"))?.let {
+                        throw IllegalArgumentException("Archive group '$archiveName' cannot use MONSTERDB $storeTypeName: $it")
                     }
                 }
                 MessageArchiveType.NONE, MessageArchiveType.WINCCOA -> {

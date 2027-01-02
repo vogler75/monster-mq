@@ -1,9 +1,10 @@
 package at.rocworks.stores
 
-import at.rocworks.Const
 import at.rocworks.stores.cratedb.UserStoreCrateDb
 import at.rocworks.stores.mongodb.UserStoreMongoDB
+import at.rocworks.stores.monsterdb.MonsterDB
 import at.rocworks.stores.postgres.UserStorePostgres
+import at.rocworks.stores.sqlite.SQLiteDatabasePath
 import at.rocworks.stores.sqlite.UserStoreSqlite
 import io.vertx.core.Vertx
 import io.vertx.core.json.JsonObject
@@ -27,9 +28,7 @@ object UserFactory {
                 )
             }
             StoreType.SQLITE -> {
-                val sqliteConfig = config.getJsonObject("SQLite")
-                val directory = sqliteConfig.getString("Path", Const.SQLITE_DEFAULT_PATH)
-                val dbPath = "$directory/monstermq.db"
+                val dbPath = "${SQLiteDatabasePath.directory(config)}/monstermq.db"
                 UserStoreSqlite(
                     path = dbPath,
                     vertx = vertx
@@ -43,6 +42,10 @@ object UserFactory {
                     password = crateDbConfig.getString("Pass"),
                     vertx = vertx
                 )
+            }
+            StoreType.MONSTERDB -> {
+                val access = MonsterDB.access(config)
+                UserStorePostgres(access.url, access.user, access.password, vertx, dialect = MonsterDB)
             }
             StoreType.MONGODB -> {
                 val mongoDbConfig = config.getJsonObject("MongoDB")

@@ -8,7 +8,8 @@ enum class DatabaseConnectionType {
     MONGODB,
     SQLITE,
     CRATEDB,
-    QUESTDB
+    QUESTDB,
+    MONSTERDB
 }
 
 data class DatabaseConnectionConfig(

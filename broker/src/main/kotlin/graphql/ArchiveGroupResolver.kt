@@ -1,14 +1,8 @@
 package at.rocworks.extensions.graphql
 
-import at.rocworks.Const
 import at.rocworks.Utils
 import at.rocworks.handlers.ArchiveHandler
 import at.rocworks.stores.*
-import at.rocworks.stores.postgres.*
-import at.rocworks.stores.cratedb.*
-import at.rocworks.stores.questdb.*
-import at.rocworks.stores.mongodb.*
-import at.rocworks.stores.sqlite.*
 import graphql.schema.DataFetcher
 import graphql.schema.DataFetchingEnvironment
 import at.rocworks.handlers.ArchiveGroup
@@ -92,6 +86,18 @@ class ArchiveGroupResolver(
                 ))
             }
         }
+        databaseConfig.getJsonObject("MonsterDB")?.let {
+            val url = it.getString("Url")
+            if (!url.isNullOrBlank()) {
+                connections.add(DatabaseConnectionConfig(
+                    name = "Default",
+                    type = DatabaseConnectionType.MONSTERDB,
+                    url = url,
+                    username = it.getString("User"),
+                    readOnly = true
+                ))
+            }
+        }
         return connections
     }
 
@@ -123,6 +129,7 @@ class ArchiveGroupResolver(
                 MessageStoreType.CRATEDB -> DatabaseConnectionType.CRATEDB
                 MessageStoreType.MONGODB -> DatabaseConnectionType.MONGODB
                 MessageStoreType.SQLITE -> DatabaseConnectionType.SQLITE
+                MessageStoreType.MONSTERDB -> DatabaseConnectionType.MONSTERDB
                 else -> null
             },
             when (archiveType) {
@@ -131,12 +138,13 @@ class ArchiveGroupResolver(
                 MessageArchiveType.QUESTDB -> DatabaseConnectionType.QUESTDB
                 MessageArchiveType.MONGODB -> DatabaseConnectionType.MONGODB
                 MessageArchiveType.SQLITE -> DatabaseConnectionType.SQLITE
+                MessageArchiveType.MONSTERDB -> DatabaseConnectionType.MONSTERDB
                 else -> null
             }
         )
 
         if (requiredTypes.isEmpty()) {
-            return io.vertx.core.Future.succeededFuture("A database connection can only be selected for PostgreSQL, CrateDB, QuestDB, MongoDB, or SQLite storage")
+            return io.vertx.core.Future.succeededFuture("A database connection can only be selected for PostgreSQL, CrateDB, QuestDB, MongoDB, SQLite, or MonsterDB storage")
         }
         if (requiredTypes.size > 1) {
             return io.vertx.core.Future.succeededFuture(
@@ -1418,103 +1426,6 @@ class ArchiveGroupResolver(
             future
         }
     }
-
-    // Helper methods
-
-    private fun createMessageStore(storeType: MessageStoreType, storeName: String, databaseConfig: JsonObject): IMessageStore? {
-        return when (storeType) {
-            MessageStoreType.NONE -> MessageStoreNone
-            MessageStoreType.MEMORY -> MessageStoreMemory(storeName)
-            MessageStoreType.HAZELCAST -> null // Cannot create without Hazelcast instance
-            MessageStoreType.POSTGRES -> {
-                val postgres = databaseConfig.getJsonObject("Postgres")
-                MessageStorePostgres(
-                    storeName,
-                    postgres.getString("Url"),
-                    postgres.getString("User"),
-                    postgres.getString("Pass")
-                )
-            }
-            MessageStoreType.CRATEDB -> {
-                val cratedb = databaseConfig.getJsonObject("CrateDB")
-                MessageStoreCrateDB(
-                    storeName,
-                    cratedb.getString("Url"),
-                    cratedb.getString("User"),
-                    cratedb.getString("Pass")
-                )
-            }
-            MessageStoreType.MONGODB -> {
-                val mongodb = databaseConfig.getJsonObject("MongoDB")
-                MessageStoreMongoDB(
-                    storeName,
-                    mongodb.getString("Url"),
-                    mongodb.getString("Database", "monstermq")
-                )
-            }
-            MessageStoreType.SQLITE -> {
-                val sqlite = databaseConfig.getJsonObject("SQLite")
-                val archiveName = storeName.removeSuffix("Lastval")
-                val dbPath = "${sqlite.getString("Path", Const.SQLITE_DEFAULT_PATH)}/monstermq-${archiveName}-lastval.db"
-                MessageStoreSQLite(
-                    storeName,
-                    dbPath
-                )
-            }
-            MessageStoreType.WINCCOA -> null
-        }
-    }
-
-    private fun createMessageArchive(archiveType: MessageArchiveType, archiveName: String, databaseConfig: JsonObject): IMessageArchive? {
-        return when (archiveType) {
-            MessageArchiveType.NONE -> MessageArchiveNone
-            MessageArchiveType.POSTGRES -> {
-                val postgres = databaseConfig.getJsonObject("Postgres")
-                MessageArchivePostgres(
-                    archiveName,
-                    postgres.getString("Url"),
-                    postgres.getString("User"),
-                    postgres.getString("Pass")
-                )
-            }
-            MessageArchiveType.CRATEDB -> {
-                val cratedb = databaseConfig.getJsonObject("CrateDB")
-                MessageArchiveCrateDB(
-                    archiveName,
-                    cratedb.getString("Url"),
-                    cratedb.getString("User"),
-                    cratedb.getString("Pass")
-                )
-            }
-            MessageArchiveType.QUESTDB -> {
-                val questdb = databaseConfig.getJsonObject("QuestDB")
-                MessageArchiveQuestDB(
-                    archiveName,
-                    questdb.getString("Url"),
-                    questdb.getString("User"),
-                    questdb.getString("Pass")
-                )
-            }
-            MessageArchiveType.MONGODB -> {
-                val mongodb = databaseConfig.getJsonObject("MongoDB")
-                MessageArchiveMongoDB(
-                    archiveName,
-                    mongodb.getString("Url"),
-                    mongodb.getString("Database", "monstermq")
-                )
-            }
-            MessageArchiveType.SQLITE -> {
-                val sqlite = databaseConfig.getJsonObject("SQLite")
-                val dbPath = "${sqlite.getString("Path", Const.SQLITE_DEFAULT_PATH)}/monstermq-${archiveName}-archive.db"
-                MessageArchiveSQLite(
-                    archiveName,
-                    dbPath
-                )
-            }
-            MessageArchiveType.WINCCOA -> null
-        }
-    }
-
 
     // Field Resolvers
 

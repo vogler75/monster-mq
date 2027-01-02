@@ -1,7 +1,6 @@
 package at.rocworks.stores.postgres
 
 import at.rocworks.Utils
-import at.rocworks.stores.DatabaseConnection
 import at.rocworks.stores.DataCatalogInstance
 import at.rocworks.stores.DataCatalogRelation
 import at.rocworks.stores.DataCatalogType
@@ -13,6 +12,7 @@ import io.vertx.core.Vertx
 import io.vertx.core.json.JsonArray
 import io.vertx.core.json.JsonObject
 import java.sql.Connection
+import java.sql.PreparedStatement
 import java.sql.ResultSet
 import java.util.logging.Logger
 
@@ -20,8 +20,9 @@ class DataCatalogStorePostgres(
     private val url: String,
     private val user: String,
     private val password: String,
-    private val schema: String? = null
-) : DatabaseConnection(Utils.getLogger(DataCatalogStorePostgres::class.java), url, user, password), IDataCatalogStore {
+    private val schema: String? = null,
+    private val dialect: PostgresDialect = PostgresDialect.PostgreSQL
+) : PostgresConnection(Utils.getLogger(DataCatalogStorePostgres::class.java), url, user, password, dialect), IDataCatalogStore {
 
     private val logger: Logger = Utils.getLogger(DataCatalogStorePostgres::class.java)
 
@@ -104,6 +105,8 @@ class DataCatalogStorePostgres(
         }
         return promise.future()
     }
+
+    private fun execute(statement: PreparedStatement): Int = dialect.transaction(statement.connection) { statement.executeUpdate() }
 
     private fun mapResultSetToType(rs: ResultSet): DataCatalogType {
         val structureString = rs.getString("structure")
@@ -205,7 +208,7 @@ class DataCatalogStorePostgres(
                 stmt.setString(5, type.structure.encode())
                 stmt.setString(6, type.topicPattern)
 
-                stmt.executeUpdate()
+                execute(stmt)
                 
                 getType(type.id).onSuccess { t -> promise.complete(t) }.onFailure { promise.fail(it) }
             }
@@ -226,11 +229,11 @@ class DataCatalogStorePostgres(
                    OR target_id IN (SELECT id FROM $TABLE_INSTANCES WHERE type_id = ?)
             """).use { stmt ->
                 repeat(4) { stmt.setString(it + 1, id) }
-                stmt.executeUpdate()
+                execute(stmt)
             }
             connection!!.prepareStatement("DELETE FROM $TABLE_TYPES WHERE id = ?").use { stmt ->
                 stmt.setString(1, id)
-                val rowsAffected = stmt.executeUpdate()
+                val rowsAffected = execute(stmt)
                 promise.complete(rowsAffected > 0)
             }
         } catch (e: Exception) {
@@ -303,7 +306,7 @@ class DataCatalogStorePostgres(
                 stmt.setString(4, instance.baseTopic)
                 stmt.setString(5, instance.properties.encode())
 
-                stmt.executeUpdate()
+                execute(stmt)
 
                 getInstance(instance.id).onSuccess { i -> promise.complete(i) }.onFailure { promise.fail(it) }
             }
@@ -322,11 +325,11 @@ class DataCatalogStorePostgres(
             ).use { stmt ->
                 stmt.setString(1, id)
                 stmt.setString(2, id)
-                stmt.executeUpdate()
+                execute(stmt)
             }
             connection!!.prepareStatement("DELETE FROM $TABLE_INSTANCES WHERE id = ?").use { stmt ->
                 stmt.setString(1, id)
-                val rowsAffected = stmt.executeUpdate()
+                val rowsAffected = execute(stmt)
                 promise.complete(rowsAffected > 0)
             }
         } catch (e: Exception) {
@@ -377,7 +380,7 @@ class DataCatalogStorePostgres(
                 stmt.setString(1, relation.sourceId)
                 stmt.setString(2, relation.targetId)
                 stmt.setString(3, relation.relationType)
-                stmt.executeUpdate()
+                execute(stmt)
                 promise.complete(relation)
             }
         } catch (e: Exception) {
@@ -395,7 +398,7 @@ class DataCatalogStorePostgres(
                 stmt.setString(1, sourceId)
                 stmt.setString(2, targetId)
                 stmt.setString(3, relationType)
-                val rowsAffected = stmt.executeUpdate()
+                val rowsAffected = execute(stmt)
                 promise.complete(rowsAffected > 0)
             }
         } catch (e: Exception) {

@@ -20,15 +20,15 @@ The ArchiveGroups and KafkaServer sections document record fields from the confi
 | `NodeName` | string | `hostname` | Custom node name for cluster identification and log prefixing (defaults to hostname if omitted) |
 | `MaxPublishRate` | integer ≥ 0 | `0` | Maximum messages per second a single client can publish before being throttled (0 = unlimited) |
 | `MaxSubscribeRate` | integer ≥ 0 | `0` | Maximum messages per second delivered to a single client (0 = unlimited) |
-| `DefaultStoreType` | `SQLITE`, `POSTGRES`, `MONGODB` | `SQLITE` | Fallback for persistent stores. Configure each archive group separately. |
-| `SessionStoreType` | `MEMORY`, `SQLITE`, `POSTGRES`, `MONGODB` | `inherit` | Store for sessions and subscriptions. |
-| `QueueStoreType` | `MEMORY`, `SQLITE`, `POSTGRES`, `MONGODB` | [See storage](storage.md) | Store for offline queued messages. |
+| `DefaultStoreType` | `SQLITE`, `POSTGRES`, `MONGODB`, `MONSTERDB` | `SQLITE` | Fallback for persistent stores. Configure each archive group separately. |
+| `SessionStoreType` | `MEMORY`, `SQLITE`, `POSTGRES`, `MONGODB`, `MONSTERDB` | `inherit` | Store for sessions and subscriptions. |
+| `QueueStoreType` | `MEMORY`, `SQLITE`, `POSTGRES`, `MONGODB`, `MONSTERDB` | [See storage](storage.md) | Store for offline queued messages. |
 | `QueueVisibilityTimeoutSeconds` | integer ≥ 1 | `30` | Visibility timeout in seconds for persistent queue stores. Messages delivered to clients but not ACKed within this window become visible again for redelivery. |
 | `MaxQueuedMessagesPerClient` | integer ≥ 0 | `10000` | Maximum number of queued offline messages per client in in-memory queues before dropping oldest messages (0 = unlimited). |
-| `RetainedStoreType` | `NONE`, `MEMORY`, `HAZELCAST`, `SQLITE`, `POSTGRES`, `CRATEDB`, `MONGODB` | `inherit` | Store for retained MQTT payloads. Omit to inherit. |
+| `RetainedStoreType` | `NONE`, `MEMORY`, `HAZELCAST`, `SQLITE`, `POSTGRES`, `CRATEDB`, `MONGODB`, `MONSTERDB` | `inherit` | Store for retained MQTT payloads. Omit to inherit. |
 | `QueuedMessagesEnabled` | boolean | `true` | Enable queuing of QoS 1 and QoS 2 messages for offline persistent MQTT sessions. |
 | `AllowRootWildcardSubscription` | boolean | `true` | Allow clients to subscribe to '#' (root wildcard). If false, SUBSCRIBE acknowledgements for '#' return failure (0x80) and the client remains connected. |
-| `ConfigStoreType` | `SQLITE`, `POSTGRES`, `MONGODB`, `NONE` | `inherit` | Backend for device and archive definitions. NONE skips normal group loading. |
+| `ConfigStoreType` | `SQLITE`, `POSTGRES`, `MONGODB`, `MONSTERDB`, `NONE` | `inherit` | Backend for device and archive definitions. NONE skips normal group loading. |
 | `NodeId` | string | `host label` | PeerLink identity. Set explicitly on each peer. NodeName identifies cluster members. |
 | `StoreType` | string | `inherit` | General store selector consulted for user and metrics storage. Prefer DefaultStoreType. |
 
@@ -47,7 +47,7 @@ The ArchiveGroups and KafkaServer sections document record fields from the confi
 | YAML path | Type or values | Default | Purpose |
 |---|---|---|---|
 | `Metrics.Enabled` | boolean | `true` | Collect broker metrics periodically. |
-| `Metrics.StoreType` | `NONE`, `MEMORY`, `SQLITE`, `POSTGRES`, `CRATEDB`, `MONGODB` | `inherit` | Use the broker backend, MEMORY or NONE. |
+| `Metrics.StoreType` | `NONE`, `MEMORY`, `SQLITE`, `POSTGRES`, `CRATEDB`, `MONGODB`, `MONSTERDB` | `inherit` | Use the broker backend, MONSTERDB, MEMORY or NONE. |
 | `Metrics.CollectionIntervalSeconds` | integer ≥ 1 | `10` | Seconds between samples. Takes precedence over the legacy CollectionInterval. |
 | `Metrics.CollectionInterval` | integer ≥ 1 | `10` | Deprecated alias for CollectionIntervalSeconds. |
 | `Metrics.RetentionHours` | integer ≥ 1 | `24` | How long metrics history is retained before automatic purging. |
@@ -58,7 +58,7 @@ The ArchiveGroups and KafkaServer sections document record fields from the confi
 | YAML path | Type or values | Default | Purpose |
 |---|---|---|---|
 | `UserManagement.Enabled` | boolean | `false` | Enable user authentication and ACL. When false, all clients have unrestricted access. |
-| `UserManagement.StoreType` | `SQLITE`, `POSTGRES`, `MONGODB`, `CRATEDB` | `inherit` | Backend for accounts and ACLs. |
+| `UserManagement.StoreType` | `SQLITE`, `POSTGRES`, `MONGODB`, `MONSTERDB`, `CRATEDB` | `inherit` | Backend for accounts and ACLs. |
 | `UserManagement.PasswordAlgorithm` | string | `bcrypt` | Account password hashing algorithm. Use bcrypt. |
 | `UserManagement.CacheRefreshInterval` | integer ≥ 1 | `60` | How often (in seconds) to reload user and ACL data from the database. |
 | `UserManagement.DisconnectOnUnauthorized` | boolean | `true` | Control disconnection on unauthorized MQTT operations. |
@@ -139,6 +139,14 @@ The ArchiveGroups and KafkaServer sections document record fields from the confi
 | `CrateDB.User` | string | — | CrateDB username |
 | `CrateDB.Pass` | string | — | CrateDB password |
 
+## MonsterMQ Core configuration · MonsterDB
+
+| YAML path | Type or values | Default | Purpose |
+|---|---|---|---|
+| `MonsterDB.Url` | string | — | JDBC connection URL (e.g. jdbc:postgresql://localhost:8087/monstermq). Needs MonsterDB 0.7.0 or newer. |
+| `MonsterDB.User` | string | — | MonsterDB account with permission to write and to create tables |
+| `MonsterDB.Pass` | string | — | MonsterDB password |
+
 ## MonsterMQ Core configuration · MongoDB
 
 | YAML path | Type or values | Default | Purpose |
@@ -161,9 +169,9 @@ The ArchiveGroups and KafkaServer sections document record fields from the confi
 | `ArchiveGroups[].Name` | string | `Default` | Unique identifier for this archive group (e.g. 'Default', 'Sensors', 'Telemetry') |
 | `ArchiveGroups[].TopicFilter` | array | `["#"]` | List of MQTT topic patterns matched by this archive group (e.g. ['#', 'sensors/#']) |
 | `ArchiveGroups[].RetainedOnly` | boolean | `false` | When true, only messages published with the RETAIN flag set will be archived |
-| `ArchiveGroups[].LastValType` | `MEMORY`, `HAZELCAST`, `POSTGRES`, `CRATEDB`, `MONGODB`, `SQLITE`, `NONE` | `MEMORY` | Backend used to store and quickly read the latest value of each topic |
-| `ArchiveGroups[].ArchiveType` | `NONE`, `POSTGRES`, `CRATEDB`, `QUESTDB`, `MONGODB`, `SQLITE` | `NONE` | Database backend used for long-term historical time-series storage |
-| `ArchiveGroups[].DatabaseConnectionName` | string or null | — | Optional named PostgreSQL or MongoDB connection if using multi-database configuration |
+| `ArchiveGroups[].LastValType` | `MEMORY`, `HAZELCAST`, `POSTGRES`, `CRATEDB`, `MONGODB`, `SQLITE`, `MONSTERDB`, `NONE` | `MEMORY` | Backend used to store and quickly read the latest value of each topic |
+| `ArchiveGroups[].ArchiveType` | `NONE`, `POSTGRES`, `CRATEDB`, `QUESTDB`, `MONGODB`, `SQLITE`, `MONSTERDB` | `NONE` | Database backend used for long-term historical time-series storage |
+| `ArchiveGroups[].DatabaseConnectionName` | string or null | — | Optional name of a saved database connection. Without it, the group uses the section of its database type. |
 | `ArchiveGroups[].RedisDbNumber` | integer or null ≥ 0 | — | Optional Redis database index (0-15) exposing this group's last-value cache via RedisServer |
 | `ArchiveGroups[].LastValRetention` | string or null | — | Persistent store retention duration or a memory value count such as 50k. |
 | `ArchiveGroups[].ArchiveRetention` | string or null | — | History retention duration such as 7d. Check backend support. |

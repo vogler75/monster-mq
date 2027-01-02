@@ -232,7 +232,8 @@
       "enum": [
         "SQLITE",
         "POSTGRES",
-        "MONGODB"
+        "MONGODB",
+        "MONSTERDB"
       ],
       "default": "SQLITE",
       "description": "Default database backend for all persistent stores (sessions, queues, archives, metrics, users) unless overridden individually. SQLITE requires zero external setup."
@@ -245,7 +246,8 @@
         "MEMORY",
         "SQLITE",
         "POSTGRES",
-        "MONGODB"
+        "MONGODB",
+        "MONSTERDB"
       ],
       "default": "DEFAULT",
       "description": "Storage backend for MQTT client sessions and subscriptions. Set to DEFAULT (or omit) to inherit from DefaultStoreType."
@@ -258,7 +260,8 @@
         "MEMORY",
         "SQLITE",
         "POSTGRES",
-        "MONGODB"
+        "MONGODB",
+        "MONSTERDB"
       ],
       "default": "DEFAULT",
       "description": "Storage backend for offline QoS 1/2 queued messages. Set to DEFAULT (or omit) to inherit from DefaultStoreType."
@@ -288,7 +291,8 @@
         "SQLITE",
         "POSTGRES",
         "CRATEDB",
-        "MONGODB"
+        "MONGODB",
+        "MONSTERDB"
       ],
       "default": "MEMORY",
       "description": "Storage backend for MQTT retained messages. Set to DEFAULT to inherit from DefaultStoreType, MEMORY for in-RAM storage, or NONE to disable retained message persistence."
@@ -365,7 +369,8 @@
             "SQLITE",
             "POSTGRES",
             "CRATEDB",
-            "MONGODB"
+            "MONGODB",
+            "MONSTERDB"
           ],
           "default": "DEFAULT",
           "description": "Metrics history backend. Set to DEFAULT (or omit) to inherit from DefaultStoreType, MEMORY for in-RAM history, or NONE to disable metrics history."
@@ -414,7 +419,7 @@
         "StoreType": {
           "type": "string",
           "title": "User Store Backend",
-          "enum": ["DEFAULT", "SQLITE", "POSTGRES", "MONGODB", "CRATEDB"],
+          "enum": ["DEFAULT", "SQLITE", "POSTGRES", "MONGODB", "MONSTERDB", "CRATEDB"],
           "default": "DEFAULT",
           "description": "Storage backend for user credentials and ACL rules. Set to DEFAULT (or omit) to inherit from DefaultStoreType."
         },
@@ -693,7 +698,8 @@
         "DEFAULT",
         "SQLITE",
         "POSTGRES",
-        "MONGODB"
+        "MONGODB",
+        "MONSTERDB"
       ],
       "default": "DEFAULT",
       "description": "Database type for storing archive and device configuration. Set to DEFAULT (or omit) to inherit from DefaultStoreType."
@@ -754,6 +760,34 @@
           "type": "string",
           "title": "Password",
           "description": "CrateDB password"
+        }
+      },
+      "required": [
+        "Url",
+        "User",
+        "Pass"
+      ]
+    },
+    "MonsterDB": {
+      "type": "object",
+      "title": "MonsterDB Connection",
+      "description": "MonsterDB 0.7.0 or newer. It uses the PostgreSQL protocol, but has no schemas: use a database of its own instead.",
+      "properties": {
+        "Url": {
+          "type": "string",
+          "title": "JDBC URL",
+          "description": "JDBC connection URL (e.g. jdbc:postgresql://localhost:8087/monstermq)",
+          "examples": ["jdbc:postgresql://localhost:8087/monstermq"]
+        },
+        "User": {
+          "type": "string",
+          "title": "Username",
+          "description": "MonsterDB account with permission to write and to create tables"
+        },
+        "Pass": {
+          "type": "string",
+          "title": "Password",
+          "description": "MonsterDB password"
         }
       },
       "required": [
@@ -1081,21 +1115,21 @@
           "LastValType": {
             "type": "string",
             "title": "Last Value Store Type",
-            "enum": ["MEMORY", "HAZELCAST", "POSTGRES", "CRATEDB", "MONGODB", "SQLITE", "NONE"],
+            "enum": ["MEMORY", "HAZELCAST", "POSTGRES", "CRATEDB", "MONGODB", "SQLITE", "MONSTERDB", "NONE"],
             "default": "MEMORY",
             "description": "Backend used to store and quickly read the latest value of each topic"
           },
           "ArchiveType": {
             "type": "string",
             "title": "Historical Archive Backend",
-            "enum": ["NONE", "POSTGRES", "CRATEDB", "QUESTDB", "MONGODB", "SQLITE"],
+            "enum": ["NONE", "POSTGRES", "CRATEDB", "QUESTDB", "MONGODB", "SQLITE", "MONSTERDB"],
             "default": "NONE",
             "description": "Database backend used for long-term historical time-series storage"
           },
           "DatabaseConnectionName": {
             "type": ["string", "null"],
             "title": "Named DB Connection",
-            "description": "Optional named PostgreSQL or MongoDB connection if using multi-database configuration"
+            "description": "Optional name of a saved database connection. Without it, the group uses the section of its database type."
           },
           "RedisDbNumber": {
             "type": ["integer", "null"],

@@ -5,11 +5,8 @@ import at.rocworks.stores.*
 import at.rocworks.Monster
 import at.rocworks.stores.ArchiveConfigStoreFactory
 import at.rocworks.stores.MessageArchiveType
-import at.rocworks.stores.cratedb.MessageArchiveCrateDB
-import at.rocworks.stores.mongodb.MessageArchiveMongoDB
-import at.rocworks.stores.postgres.MessageArchivePostgres
-import at.rocworks.stores.questdb.MessageArchiveQuestDB
-import at.rocworks.stores.sqlite.MessageArchiveSQLite
+import at.rocworks.stores.monsterdb.MonsterDB
+import at.rocworks.stores.sqlite.SQLiteDatabasePath
 import at.rocworks.stores.PayloadFormat
 import io.vertx.core.*
 import io.vertx.core.eventbus.Message
@@ -19,6 +16,7 @@ import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Callable
+import java.util.concurrent.TimeUnit
 import java.util.logging.Logger
 
 
@@ -33,6 +31,9 @@ class ArchiveHandler(
 
     // Track all deployed ArchiveGroups with their deployment IDs
     private val deployedArchiveGroups = ConcurrentHashMap<String, ArchiveGroupInfo>()
+
+    // Starts in progress: a group must not be deployed twice, and it can only be stopped when it is deployed
+    private val pendingStarts = ConcurrentHashMap<String, Future<Boolean>>()
 
     // Keep reference to deployed ConfigStore if using database
     private var deployedConfigStore: IArchiveConfigStore? = null
@@ -388,9 +389,7 @@ class ArchiveHandler(
 
                             // Deploy each archive group
                             val deploymentFutures: List<Future<ArchiveGroup?>> = archiveGroups.map { archiveGroup ->
-                                val archiveGroupOptions = DeploymentOptions().setThreadingModel(ThreadingModel.WORKER)
-
-                                vertx.deployVerticle(archiveGroup, archiveGroupOptions)
+                                vertx.deployVerticle(archiveGroup, archiveGroup.deploymentOptions())
                                     .map { deploymentId ->
                                         // Track the deployment
                                         val archiveInfo = ArchiveGroupInfo(archiveGroup, deploymentId, true)
@@ -438,6 +437,7 @@ class ArchiveHandler(
         configJson.getJsonObject("QuestDB")?.let { databaseConfig.put("QuestDB", it) }
         configJson.getJsonObject("MongoDB")?.let { databaseConfig.put("MongoDB", it) }
         configJson.getJsonObject("SQLite")?.let { databaseConfig.put("SQLite", it) }
+        configJson.getJsonObject("MonsterDB")?.let { databaseConfig.put("MonsterDB", it) }
         configJson.getJsonObject("Kafka")?.let { databaseConfig.put("Kafka", it) }
         return databaseConfig
     }
@@ -461,7 +461,17 @@ class ArchiveHandler(
         return url.substring(0, authorityStart) + "$encodedUser:$encodedPass@$hostAuthority" + url.substring(pathStart)
     }
 
-    private fun resolveDatabaseConfig(archiveGroup: ArchiveGroup, configStore: IArchiveConfigStore? = deployedConfigStore): Future<JsonObject> {
+    private fun resolveDatabaseConfig(archiveGroup: ArchiveGroup, configStore: IArchiveConfigStore? = deployedConfigStore): Future<JsonObject> =
+        selectDatabaseConfig(archiveGroup, configStore).map { config ->
+            if (archiveGroup.getLastValType() == MessageStoreType.MONSTERDB || archiveGroup.getArchiveType() == MessageArchiveType.MONSTERDB) {
+                MonsterDB.configError(config.getJsonObject("MonsterDB"))?.let {
+                    throw IllegalArgumentException("Archive group '${archiveGroup.name}' cannot use MONSTERDB: $it")
+                }
+            }
+            config
+        }
+
+    private fun selectDatabaseConfig(archiveGroup: ArchiveGroup, configStore: IArchiveConfigStore?): Future<JsonObject> {
         val selectedName = archiveGroup.getDatabaseConnectionName()
         val baseConfig = createDatabaseConfig()
         if (selectedName.isNullOrBlank()) {
@@ -474,6 +484,7 @@ class ArchiveHandler(
                 MessageStoreType.CRATEDB -> DatabaseConnectionType.CRATEDB
                 MessageStoreType.MONGODB -> DatabaseConnectionType.MONGODB
                 MessageStoreType.SQLITE -> DatabaseConnectionType.SQLITE
+                MessageStoreType.MONSTERDB -> DatabaseConnectionType.MONSTERDB
                 else -> null
             },
             when (archiveGroup.getArchiveType()) {
@@ -482,6 +493,7 @@ class ArchiveHandler(
                 MessageArchiveType.QUESTDB -> DatabaseConnectionType.QUESTDB
                 MessageArchiveType.MONGODB -> DatabaseConnectionType.MONGODB
                 MessageArchiveType.SQLITE -> DatabaseConnectionType.SQLITE
+                MessageArchiveType.MONSTERDB -> DatabaseConnectionType.MONSTERDB
                 else -> null
             }
         )
@@ -524,6 +536,12 @@ class ArchiveHandler(
                 DatabaseConnectionType.SQLITE -> baseConfig.put("SQLite", JsonObject()
                     .put("Path", connection.url)
                 )
+                DatabaseConnectionType.MONSTERDB -> baseConfig.put("MonsterDB", JsonObject()
+                    .put("Url", connection.url)
+                    .put("User", connection.username ?: "")
+                    .put("Pass", connection.password ?: "")
+                    .put("Schema", connection.schema)
+                )
             }
             return baseConfig
         }
@@ -536,7 +554,8 @@ class ArchiveHandler(
                         DatabaseConnectionType.CRATEDB -> configJson.getJsonObject("CrateDB")?.getString("Url").isNullOrBlank()
                         DatabaseConnectionType.QUESTDB -> configJson.getJsonObject("QuestDB")?.getString("Url").isNullOrBlank()
                         DatabaseConnectionType.MONGODB -> configJson.getJsonObject("MongoDB")?.getString("Url").isNullOrBlank()
-                        DatabaseConnectionType.SQLITE -> configJson.getJsonObject("SQLite")?.getString("Path").isNullOrBlank()
+                        DatabaseConnectionType.SQLITE -> SQLiteDatabasePath.directory(configJson).isBlank()
+                        DatabaseConnectionType.MONSTERDB -> configJson.getJsonObject("MonsterDB")?.getString("Url").isNullOrBlank()
                     }
                 }
                 return if (missingTypes.isEmpty()) {
@@ -547,7 +566,7 @@ class ArchiveHandler(
             }
 
             val requiredType = requiredTypes.firstOrNull()
-                ?: return Future.failedFuture("Default database connection can only be used for Postgres, CrateDB, QuestDB, MongoDB, or SQLite stores")
+                ?: return Future.failedFuture("Default database connection can only be used for Postgres, CrateDB, QuestDB, MongoDB, SQLite, or MonsterDB stores")
             val connection = when (requiredType) {
                 DatabaseConnectionType.POSTGRES -> configJson.getJsonObject("Postgres")?.let {
                     val url = it.getString("Url")
@@ -593,17 +612,28 @@ class ArchiveHandler(
                         readOnly = true
                     )
                 }
-                DatabaseConnectionType.SQLITE -> configJson.getJsonObject("SQLite")?.let {
-                    val path = it.getString("Path")
-                    if (path.isNullOrEmpty()) null else DatabaseConnectionConfig(
+                DatabaseConnectionType.SQLITE -> SQLiteDatabasePath.directory(configJson).let { path ->
+                    if (path.isEmpty()) null else DatabaseConnectionConfig(
                         name = "Default",
                         type = DatabaseConnectionType.SQLITE,
                         url = path,
                         readOnly = true
                     )
                 }
+                DatabaseConnectionType.MONSTERDB -> configJson.getJsonObject("MonsterDB")?.let {
+                    val url = it.getString("Url")
+                    if (url.isNullOrEmpty()) null else DatabaseConnectionConfig(
+                        name = "Default",
+                        type = DatabaseConnectionType.MONSTERDB,
+                        url = url,
+                        username = it.getString("User"),
+                        password = it.getString("Pass"),
+                        schema = it.getString("Schema"),
+                        readOnly = true
+                    )
+                }
             }
-            return Future.succeededFuture(apply(connection))
+            return Future.succeededFuture(connection).map { apply(it) } // Fails the future if apply throws
         }
 
         if (configStore == null) {
@@ -640,77 +670,21 @@ class ArchiveHandler(
         )
     }
 
-    fun getMessageArchive(
-        name: String,
-        storeType: MessageArchiveType,
-        postgresUrl: String, postgresUser: String, postgresPass: String,
-        crateDbUrl: String, crateDbUser: String, crateDbPass: String,
-        questDbUrl: String = "", questDbUser: String = "", questDbPass: String = "",
-        mongoDbUrl: String, mongoDbDatabase: String,
-        sqlitePath: String,
-        kafkaServers: String
-    ): Pair<IMessageArchive?, Future<Void>> {
-        val promise = Promise.promise<Void>()
-
-        val archive = when (storeType) {
-            MessageArchiveType.NONE -> {
-                promise.complete()
-                MessageArchiveNone
-            }
-            MessageArchiveType.POSTGRES -> {
-                val store = MessageArchivePostgres(
-                    name,
-                    postgresUrl, postgresUser, postgresPass
-                )
-                val options: DeploymentOptions = DeploymentOptions().setThreadingModel(ThreadingModel.WORKER)
-                vertx.deployVerticle(store, options).onComplete { promise.complete() }
-                store
-            }
-            MessageArchiveType.CRATEDB -> {
-                val store = MessageArchiveCrateDB(
-                    name,
-                    crateDbUrl, crateDbUser, crateDbPass
-                )
-                val options: DeploymentOptions = DeploymentOptions().setThreadingModel(ThreadingModel.WORKER)
-                vertx.deployVerticle(store, options).onComplete { promise.complete() }
-                store
-            }
-            MessageArchiveType.QUESTDB -> {
-                val store = MessageArchiveQuestDB(
-                    name,
-                    questDbUrl, questDbUser, questDbPass
-                )
-                val options: DeploymentOptions = DeploymentOptions().setThreadingModel(ThreadingModel.WORKER)
-                vertx.deployVerticle(store, options).onComplete { promise.complete() }
-                store
-            }
-            MessageArchiveType.MONGODB -> {
-                val store = MessageArchiveMongoDB(
-                    name,
-                    mongoDbUrl, mongoDbDatabase
-                )
-                val options: DeploymentOptions = DeploymentOptions().setThreadingModel(ThreadingModel.WORKER)
-                vertx.deployVerticle(store, options).onComplete { promise.complete() }
-                store
-            }
-            MessageArchiveType.SQLITE -> {
-                val store = MessageArchiveSQLite(name, sqlitePath)
-                val options: DeploymentOptions = DeploymentOptions().setThreadingModel(ThreadingModel.WORKER)
-                vertx.deployVerticle(store, options).onComplete { promise.complete() }
-                store
-            }
-            MessageArchiveType.WINCCOA -> {
-                promise.fail("WINCCOA stores need MonsterMQ Edge embedded in the WinCC OA manager (WCCOAmmq) with WinCCOaNative.Namespace enabled")
-                null
-            }
-        }
-
-        return archive to promise.future()
-    }
-
     // Runtime ArchiveGroup Management Methods
 
     fun startArchiveGroup(name: String, shouldBroadcast: Boolean = true): Future<Boolean> {
+        val promise = Promise.promise<Boolean>()
+        pendingStarts.putIfAbsent(name, promise.future())?.let { return it }
+        val start = Future.succeededFuture<Void>().compose { loadAndDeployArchiveGroup(name, shouldBroadcast) }
+        start.onComplete {
+            pendingStarts.remove(name)
+            if (promise.future().failed()) stopArchiveGroup(name, shouldBroadcast) // Too late, it was reported as failed
+        }
+        start.timeout(30, TimeUnit.SECONDS).onComplete(promise)
+        return promise.future()
+    }
+
+    private fun loadAndDeployArchiveGroup(name: String, shouldBroadcast: Boolean): Future<Boolean> {
         val promise = Promise.promise<Boolean>()
 
         // Check if already deployed
@@ -739,6 +713,9 @@ class ArchiveHandler(
                             promise.complete(false) // Don't fail the future, just return false
                         }
                     }
+                } else if (result.failed()) { // For example its database connection is missing
+                    logger.severe("Failed to load ArchiveGroup [$name]: ${result.cause()?.message}")
+                    promise.fail(result.cause())
                 } else {
                     logger.warning("ArchiveGroup [$name] not found in database")
                     promise.complete(false)
@@ -772,6 +749,10 @@ class ArchiveHandler(
     }
 
     fun stopArchiveGroup(name: String, shouldBroadcast: Boolean = true): Future<Boolean> {
+        pendingStarts[name]?.takeUnless { it.isComplete }?.let { start ->
+            return start.transform { _ -> stopArchiveGroup(name, shouldBroadcast) }
+        }
+
         val promise = Promise.promise<Boolean>()
 
         val archiveInfo = deployedArchiveGroups[name]
@@ -1002,18 +983,24 @@ class ArchiveHandler(
 
     private fun deployArchiveGroupRuntime(archiveGroup: ArchiveGroup): Future<String> {
         val promise = Promise.promise<String>()
-        val options = DeploymentOptions().setThreadingModel(ThreadingModel.WORKER)
 
-        vertx.deployVerticle(archiveGroup, options).onComplete { result ->
+        vertx.deployVerticle(archiveGroup, archiveGroup.deploymentOptions()).onComplete { result ->
             if (result.succeeded()) {
                 val deploymentId = result.result()
+
+                // Register with MessageHandler for message routing
+                try {
+                    messageHandler?.registerArchiveGroup(archiveGroup)
+                        ?: logger.warning("MessageHandler not available - archive group [${archiveGroup.name}] won't receive messages")
+                } catch (e: Exception) { // No queue, for example because its directory is not writable
+                    logger.severe("Failed to register ArchiveGroup [${archiveGroup.name}]: ${e.message}")
+                    vertx.undeploy(deploymentId).onComplete { promise.fail(e) }
+                    return@onComplete
+                }
+
                 val archiveInfo = ArchiveGroupInfo(archiveGroup, deploymentId, true)
                 deployedArchiveGroups[archiveGroup.name] = archiveInfo
                 logger.fine("ArchiveGroup [${archiveGroup.name}] deployed at runtime with ID: $deploymentId")
-
-                // Register with MessageHandler for message routing
-                messageHandler?.registerArchiveGroup(archiveGroup)
-                    ?: logger.warning("MessageHandler not available - archive group [${archiveGroup.name}] won't receive messages")
 
                 // Populate in-memory last-value store with existing retained messages
                 archiveGroup.populateFromRetainedStore()

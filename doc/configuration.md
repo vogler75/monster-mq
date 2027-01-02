@@ -114,7 +114,9 @@ RetainedStoreType: SQLITE
 ConfigStoreType: POSTGRES
 ```
 
-See `doc/databases.md` for backend-specific connection options (`Postgres`, `CrateDB`, `MongoDB`, `SQLite`).
+`MONSTERDB` is available for every store, also as `DefaultStoreType`. It needs the section `MonsterDB` with `Url`, `User` and `Pass`, without a `Schema`. If the section is missing, the broker does not start.
+
+See `doc/databases.md` for backend-specific connection options (`Postgres`, `CrateDB`, `MongoDB`, `SQLite`, `QuestDB`, `MonsterDB`).
 
 ## Kafka Integration
 

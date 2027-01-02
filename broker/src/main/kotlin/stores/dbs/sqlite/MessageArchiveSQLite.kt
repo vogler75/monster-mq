@@ -103,7 +103,8 @@ class MessageArchiveSQLite(
         }
 
         try {
-            sqlClient.executeBatchSync(sql, batchParams)
+            // Not with executeBatchSync, because it hides errors
+            sqlClient.executeBatch(sql, batchParams).toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS)
             logger.finer { "Added ${messages.size} messages to archive" }
         } catch (e: Exception) {
             logger.warning("Error inserting batch history data: ${e.message}")

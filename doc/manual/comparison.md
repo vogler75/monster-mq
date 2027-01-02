@@ -9,7 +9,7 @@
 | Subscription distribution | Use ordinary subscriptions. Core rejects shared subscriptions in this snapshot | Shared subscriptions available, including `$share/group/filter` |
 | Keep client state across node failover | Hazelcast cluster with shared persistent stores | Independent sessions per broker |
 | Forward accepted messages between sites | PeerLink with Core or Edge, or MQTT bridges | PeerLink with Core or Edge, or MQTT bridges |
-| Local persistence | SQLite directory, PostgreSQL, MongoDB | SQLite file, PostgreSQL, MongoDB, special embedded WinCC OA mode |
+| Local persistence | SQLite directory, PostgreSQL, MonsterDB, MongoDB | SQLite file, PostgreSQL, MongoDB, special embedded WinCC OA mode |
 | Protocol access | Native NATS, Kafka and Redis servers, client bridges including NATS and Redis | Native NATS, Kafka and Redis servers, MQTT and Kafka client bridges |
 | Integrate plant equipment | OPC UA client and server, PLC4X, Sparkplug B decoder, WinCC OA and Unified | WinCC OA and Unified, native OA embedding, video snapshots |
 | Process data | Flows, scripts, AI agents, schema policies, database loggers | Scripts, native WinCC OA UNS modeler, camera and host telemetry |

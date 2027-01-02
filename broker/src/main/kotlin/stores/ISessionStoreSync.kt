@@ -8,7 +8,8 @@ enum class SessionStoreType {
     MEMORY,
     POSTGRES,
     MONGODB,
-    SQLITE
+    SQLITE,
+    MONSTERDB
 }
 
 /** Entry of the client information: seconds to wait before the last will is published. */

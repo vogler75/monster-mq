@@ -1,12 +1,13 @@
 package at.rocworks.stores
 
-import at.rocworks.Const
+import at.rocworks.stores.monsterdb.MonsterDB
 import at.rocworks.stores.postgres.MetricsStorePostgres
 import at.rocworks.stores.cratedb.MetricsStoreCrateDB
 import at.rocworks.stores.memory.MetricsStoreMemory
 import at.rocworks.stores.memory.MetricsStoreNone
 import at.rocworks.stores.mongodb.MetricsStoreMongoDB
 import at.rocworks.stores.sqlite.MetricsStoreSQLite
+import at.rocworks.stores.sqlite.SQLiteDatabasePath
 import io.vertx.core.json.JsonObject
 
 object MetricsStoreFactory {
@@ -36,6 +37,10 @@ object MetricsStoreFactory {
                     schema = postgresConfig.getString("Schema")
                 )
             }
+            MetricsStoreType.MONSTERDB -> {
+                val access = MonsterDB.access(config)
+                MetricsStorePostgres(storeName, access.url, access.user, access.password, dialect = MonsterDB)
+            }
             MetricsStoreType.CRATEDB -> {
                 val crateDbConfig = config.getJsonObject("CrateDB")
                     ?: throw IllegalArgumentException("CrateDB configuration not found")
@@ -56,10 +61,7 @@ object MetricsStoreFactory {
                 )
             }
             MetricsStoreType.SQLITE -> {
-                val sqliteConfig = config.getJsonObject("SQLite")
-                    ?: throw IllegalArgumentException("SQLite configuration not found")
-                val directory = sqliteConfig.getString("Path", Const.SQLITE_DEFAULT_PATH)
-                val dbPath = "$directory/monstermq.db"
+                val dbPath = "${SQLiteDatabasePath.directory(config)}/monstermq.db"
                 MetricsStoreSQLite(
                     name = storeName,
                     dbPath = dbPath

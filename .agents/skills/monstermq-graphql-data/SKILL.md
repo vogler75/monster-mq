@@ -145,8 +145,8 @@ query GetArchiveGroups($enabled: Boolean) {
     deployed
     topicFilter        # Match this filter against your topic of interest!
     retainedOnly
-    lastValType        # MEMORY, HAZELCAST, POSTGRES, CRATEDB, MONGODB, SQLITE
-    archiveType        # POSTGRES, CRATEDB, MONGODB, SQLITE, NONE
+    lastValType        # MEMORY, HAZELCAST, POSTGRES, CRATEDB, MONGODB, SQLITE, MONSTERDB
+    archiveType        # POSTGRES, CRATEDB, MONGODB, SQLITE, MONSTERDB, NONE
     databaseConnectionName
     payloadFormat
     lastValRetention

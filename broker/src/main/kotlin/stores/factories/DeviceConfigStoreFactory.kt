@@ -1,11 +1,12 @@
 package at.rocworks.stores
 
-import at.rocworks.Const
 import at.rocworks.stores.IDeviceConfigStore
 import io.vertx.core.Vertx
 import io.vertx.core.json.JsonObject
+import at.rocworks.stores.monsterdb.MonsterDB
 import at.rocworks.stores.postgres.DeviceConfigStorePostgres
 import at.rocworks.stores.sqlite.DeviceConfigStoreSQLite
+import at.rocworks.stores.sqlite.SQLiteDatabasePath
 import at.rocworks.stores.cratedb.DeviceConfigStoreCrateDB
 import at.rocworks.stores.mongodb.DeviceConfigStoreMongoDB
 
@@ -63,6 +64,11 @@ object DeviceConfigStoreFactory {
                 }
             }
 
+            "MONSTERDB" -> {
+                val access = MonsterDB.access(config)
+                DeviceConfigStorePostgres(vertx, access.url, access.user, access.password, dialect = MonsterDB)
+            }
+
             "CRATEDB" -> {
                 val crateConfig = config.getJsonObject("CrateDB")
                 if (crateConfig != null) {
@@ -95,15 +101,9 @@ object DeviceConfigStoreFactory {
             }
 
             "SQLITE" -> {
-                val sqliteConfig = config.getJsonObject("SQLite")
-                if (sqliteConfig != null) {
-                    // Use main database file for device configs
-                    val directory = sqliteConfig.getString("Path", Const.SQLITE_DEFAULT_PATH)
-                    val dbPath = "$directory/monstermq.db"
-                    DeviceConfigStoreSQLite(vertx, dbPath)
-                } else {
-                    null
-                }
+                // Use main database file for device configs
+                val dbPath = "${SQLiteDatabasePath.directory(config)}/monstermq.db"
+                DeviceConfigStoreSQLite(vertx, dbPath)
             }
 
             else -> null

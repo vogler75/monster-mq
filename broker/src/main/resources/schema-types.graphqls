@@ -32,6 +32,7 @@ enum MessageStoreType {
     CRATEDB
     MONGODB
     SQLITE
+    MONSTERDB
     WINCCOA
 }
 
@@ -42,6 +43,7 @@ enum MessageArchiveType {
     QUESTDB
     MONGODB
     SQLITE
+    MONSTERDB
     WINCCOA
 }
 
