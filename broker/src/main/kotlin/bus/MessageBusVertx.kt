@@ -15,8 +15,9 @@ class MessageBusVertx(): AbstractVerticle(), IMessageBus {
         startPromise.complete()
     }
 
-    override fun publishMessageToBus(message: BrokerMessage) {
+    override fun publishMessageToBus(message: BrokerMessage, onSent: () -> Unit) {
         vertx.eventBus().publish(messageAddress(), message)
+        onSent()
     }
 
     override fun subscribeToMessageBus(callback: (BrokerMessage)->Unit): Future<Void> {

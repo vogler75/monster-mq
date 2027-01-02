@@ -65,6 +65,7 @@ open class SessionHandler(
     // Message bus metrics (inter-node communication)
     private val messageBusOut = AtomicLong(0) // Messages sent to other nodes
     private val messageBusIn = AtomicLong(0)  // Messages received from other nodes
+    private val countBusOut: () -> Unit = { messageBusOut.incrementAndGet() }
 
     var peerLinkManager: at.rocworks.peerlink.PeerLinkManager? = null
     var peerLinkReceiveBus: Boolean = true
@@ -576,9 +577,7 @@ open class SessionHandler(
         // Internal Vert.x message bus broadcast is no longer used - we use targeted messaging
         val f0 = if (messageBus.isExternalTransport) {
             logger.fine("Subscribing to external message bus [${messageBus.javaClass.simpleName}] [${Utils.getCurrentFunctionName()}]")
-            messageBus.subscribeToMessageBus { message ->
-                publishMessage(message, forwardToExternalBus = false)
-            }
+            messageBus.subscribeToMessageBus(::receiveFromExternalBus)
         } else {
             logger.fine("Skipping internal message bus subscription - using targeted messaging only [${Utils.getCurrentFunctionName()}]")
             Future.succeededFuture()
@@ -2048,6 +2047,11 @@ open class SessionHandler(
         return messageHandler.saveMessage(message)
     }
 
+    internal fun receiveFromExternalBus(message: BrokerMessage) {
+        messageBusIn.incrementAndGet()
+        publishMessage(message, forwardToExternalBus = false)
+    }
+
     private fun publishMessage(original: BrokerMessage, forwardToExternalBus: Boolean) {
         val resolver = VirtualTopicTreeManager.resolver()
         val message = if (!resolver.isEmpty && resolver.inVirtualNamespace(original.topicName)) {
@@ -2063,7 +2067,8 @@ open class SessionHandler(
         if (message.peer == null && message.peerSource == null) {
             peerLinkManager?.capture(message)
         }
-        if (message.peer != null) {
+        // Messages of the external bus are already counted, even if they were PeerLink replicas on the sending broker
+        if (message.peer != null && forwardToExternalBus) {
             messageBusIn.incrementAndGet()
         }
 
@@ -2097,8 +2102,7 @@ open class SessionHandler(
         // Still save to archive (happens for both paths)
         messageHandler.saveMessage(message)
         if (forwardToExternalBus && messageBus.isExternalTransport) {
-            messageBus.publishMessageToBus(message)
-            messageBusOut.incrementAndGet()
+            messageBus.publishMessageToBus(message, countBusOut)
         }
     }
 

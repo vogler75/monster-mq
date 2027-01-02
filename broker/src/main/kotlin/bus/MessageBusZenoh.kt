@@ -152,11 +152,11 @@ class MessageBusZenoh(
         return Future.succeededFuture()
     }
 
-    override fun publishMessageToBus(message: BrokerMessage) {
+    override fun publishMessageToBus(message: BrokerMessage, onSent: () -> Unit) {
         if (connection?.session == null || !isAllowed(message.topicName)) return
         val zenohKey = ZenohTopicMapper.mapToZenohKey(message.topicName, localPrefix, remotePrefix) ?: return
         remember(message.messageUuid)
-        sender.offer(ZenohSender.Item(zenohKey, message) {})
+        sender.offer(ZenohSender.Item(zenohKey, message, onSent))
     }
 
     private fun send(item: ZenohSender.Item, control: CongestionControl) {
@@ -169,7 +169,8 @@ class MessageBusZenoh(
                 attachment = ZBytes.from(ZenohMessageEnvelope.encode(brokerId, instanceId, item.message))
             }
             session.put(KeyExpr.tryFrom(item.key), ZBytes.from(item.message.payload), options)
-            item.onSent()
+            // Without a link Zenoh takes the message but sends it to nobody
+            if (connection?.isLinked == true) item.onSent()
         } catch (error: Throwable) {
             // The thread of the sender must survive any problem with a single message
             publishWarning.warn { "Failed to publish [${item.message.topicName}] to Zenoh: ${error.message}" }

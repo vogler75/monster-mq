@@ -196,6 +196,13 @@ Zenoh:
 QoS 1 and 2 publishers get their acknowledgement from the local broker and not from the others. Zenoh does
 not confirm the delivery, so the federation does not guarantee it for any QoS.
 
+### Metrics
+
+`messageBusOut` counts the messages that were handed to Zenoh while another node was connected, not the ones
+that a filter or a full queue held back. Messages that Zenoh itself discards with `DROP` are included.
+`messageBusIn` counts the messages that were received and accepted. Both also contain the traffic of the
+other links between brokers, such as PeerLink replicas.
+
 ## Current-value queries
 
 The bridge declares Zenoh queryables for its mapped `Allow` expressions. A Zenoh

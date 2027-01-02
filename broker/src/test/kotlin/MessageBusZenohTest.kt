@@ -776,6 +776,23 @@ class MessageBusZenohTest {
         assertTrue("A call took $maxMs ms", maxMs < 1_000)
     }
 
+    @Test
+    fun `only messages that Zenoh has sent are reported`() {
+        val bridge = startBridge("a", "r/plant/$PROBE", localPrefix = "data", allow = listOf("data/plant/#", "other/#"), deny = listOf("+/plant/secret"))
+        val sent = CopyOnWriteArrayList<String>()
+        fun publish(vararg topics: String) = topics.forEach { topic -> bridge.bus.publishMessageToBus(message(topic)) { sent.add(topic) } }
+
+        publish("data/plant/secret", "other/x", "denied/x", "data/plant/x", "data/lab/x", "data/plant/y")
+        await("the messages") { sent.size >= 2 }
+
+        router.close()
+        captureWarnings { warnings -> await("the loss of the connection") { warnings.isNotEmpty() } }
+        publish("data/plant/offline")
+        bridge.undeploy()
+        publish("data/plant/stopped")
+        assertEquals(listOf("data/plant/x", "data/plant/y"), sent)
+    }
+
     private companion object {
         const val QUERY_TIMEOUT_S = 3L
         const val PROBE = "test-probe"

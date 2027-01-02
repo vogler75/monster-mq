@@ -52,11 +52,11 @@ class MessageBusKafka(
         return Future.succeededFuture()
     }
 
-    override fun publishMessageToBus(message: BrokerMessage) {
+    override fun publishMessageToBus(message: BrokerMessage, onSent: () -> Unit) {
             val codec = BrokerMessageCodec()
             val buffer = Buffer.buffer()
             codec.encodeToWire(buffer, message)
             val record = KafkaProducerRecord.create<String, ByteArray>(topicName, message.topicName, buffer.bytes)
-            kafkaProducer?.send(record)
+            kafkaProducer?.send(record)?.onSuccess { onSent() }
     }
 }
