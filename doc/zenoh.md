@@ -104,6 +104,17 @@ Zenoh:
     - tcp/zenoh-router-2.example:7447
 ```
 
+### Connection
+
+The broker starts even if it cannot open the Zenoh session, for example because the router is not running
+yet. It tries again in the background, after one second and then with increasing delays of up to one minute.
+Set `RequireConnection: true` to stop the broker instead if the first attempt fails. An invalid
+configuration always stops it. In peer mode a session opens without other nodes, so there is nothing to
+wait for.
+
+An open session reconnects by itself after an interruption. The broker logs when it has lost the connection
+to all other nodes and when it is back. Messages published in the meantime are not sent later.
+
 ## Current-value queries
 
 The bridge declares Zenoh queryables for its mapped `Allow` expressions. A Zenoh

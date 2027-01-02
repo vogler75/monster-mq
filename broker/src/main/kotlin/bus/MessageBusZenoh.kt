@@ -17,12 +17,10 @@ import io.zenoh.bytes.Encoding
 import io.zenoh.bytes.ZBytes
 import io.zenoh.handlers.Callback
 import io.zenoh.keyexpr.KeyExpr
-import io.zenoh.pubsub.CallbackSubscriber
 import io.zenoh.pubsub.PutOptions
 import io.zenoh.qos.Reliability
 import io.zenoh.sample.Sample
 import io.zenoh.sample.SampleKind
-import io.zenoh.query.CallbackQueryable
 import io.zenoh.query.Query
 import java.util.concurrent.Callable
 
@@ -45,10 +43,9 @@ class MessageBusZenoh(
     private val ttlMs = dedupConfig.getLong("TtlSeconds", 300L) * 1_000L
     private val queryLimits = ZenohQueryHandler.Limits(zenohConfig.getJsonObject("Queries", JsonObject()))
 
-    private var session: Session? = null
-    private var queryHandler: ZenohQueryHandler? = null
-    private val subscribers = mutableListOf<CallbackSubscriber>()
-    private val queryables = mutableListOf<CallbackQueryable>()
+    private val requireConnection = zenohConfig.getBoolean("RequireConnection", false)
+
+    @Volatile private var connection: ZenohConnection? = null
     private val publishWarning = RateLimitedWarning(logger)
     private val rejectedSampleWarning = RateLimitedWarning(logger)
     private val consumeWarning = RateLimitedWarning(logger)
@@ -63,61 +60,77 @@ class MessageBusZenoh(
         require(ttlMs > 0) { "Zenoh.Deduplication.TtlSeconds must be greater than zero" }
         require(localPrefix.none { it == '+' || it == '#' }) { "Zenoh.LocalPrefix must not contain wildcards" }
         require(remotePrefix.none { it in "*$?#" }) { "Zenoh.RemotePrefix must not contain any of * $ ? #" }
+        endpoints.forEach {
+            // Zenoh reports an unknown protocol in the same way as an unreachable address
+            require(it.substringBefore('/') in PROTOCOLS) { "Zenoh.Connect contains an endpoint that does not start with one of $PROTOCOLS" }
+        }
         if (mode == "client") require(endpoints.isNotEmpty()) { "Zenoh.Connect requires at least one locator in client mode" }
     }
 
     override fun start(startPromise: Promise<Void>) {
-        vertx.executeBlocking(Callable<Void?> {
-            val configJson = JsonObject().put("mode", mode)
-            if (endpoints.isNotEmpty()) {
-                val endpointsArray = JsonArray()
-                endpoints.forEach { endpointsArray.add(it) }
-                configJson.put("connect", JsonObject().put("endpoints", endpointsArray))
-            }
-            val config = Config.fromJson(configJson.encode())
-            val opened = Zenoh.open(config)
-            try {
-                val allowFilters = allowFilters()
-                // Without the filters covered by another one
-                val subscriptionFilters = ZenohTopicMapper.minimalFilters(allowFilters)
-                val subscriptionKeys = subscriptionFilters
-                    .map { ZenohTopicMapper.subscriptionKey(it, localPrefix, remotePrefix)!! }
+        val allowFilters = allowFilters()
+        // Without the filters covered by another one
+        val subscriptionFilters = ZenohTopicMapper.minimalFilters(allowFilters)
+        val subscriptionKeys = subscriptionFilters
+            .map { KeyExpr.tryFrom(ZenohTopicMapper.subscriptionKey(it, localPrefix, remotePrefix)!!) }
+        // An invalid configuration is an error at startup, in contrast to an unreachable network
+        sessionConfig()
 
-                val declaredSubscribers = subscriptionKeys.mapIndexed { index, key ->
-                    // Zenoh delivers a sample once per matching subscriber, so only the first matching one handles it
-                    val isOwner = { topic: String ->
-                        subscriptionFilters.size == 1 || subscriptionFilters.indexOfFirst { TopicTree.matches(it, topic) } == index
-                    }
-                    opened.declareSubscriber(KeyExpr.tryFrom(key), Callback<Sample> { sample -> handleSample(sample, isOwner) })
-                }
-                
-                val handler = ZenohQueryHandler(
-                    brokerId, localPrefix, remotePrefix, allowFilters, ::isAllowed, currentValueStores, queryLimits, logger
-                )
-                queryHandler = handler
-                val queryableKeys = subscriptionKeys.map { KeyExpr.tryFrom(it) }
-                val declaredQueryables = queryableKeys.mapIndexed { index, key ->
-                    // Zenoh hands a query to every queryable it overlaps, but the first one answers for all filters
-                    opened.declareQueryable(key, Callback<Query> { query ->
-                        if (queryableKeys.indexOfFirst { it.intersects(query.keyExpr) } == index) handler.handle(query)
-                        else query.close()
-                    })
-                }
-
-                session = opened
-                subscribers.addAll(declaredSubscribers)
-                queryables.addAll(declaredQueryables)
-            } catch (error: Exception) {
-                queryHandler?.close()
-                opened.close()
-                throw error
+        val opening = ZenohConnection(
+            "as [$brokerId] in [$mode] mode to $endpoints using $subscriptionKeys",
+            open = { Zenoh.open(sessionConfig()) },
+            setUp = { session -> declare(session, allowFilters, subscriptionFilters, subscriptionKeys) },
+            logger
+        )
+        connection = opening
+        opening.start().onComplete { result ->
+            if (result.succeeded() || !requireConnection) startPromise.tryComplete()
+            else {
+                // Vert.x does not call stop after a failed start
+                opening.close()
+                startPromise.tryFail("Unable to start Zenoh federation: ${result.cause().message}")
             }
-            null
-        }).onSuccess {
-            logger.info("Zenoh federation connected as [$brokerId] in [$mode] mode to $endpoints using ${subscribers.map { it.keyExpr }}")
-            startPromise.complete()
-        }.onFailure { error ->
-            startPromise.fail("Unable to start Zenoh federation: ${error.message}")
+        }
+        // An address that does not answer must not delay the start of the broker
+        if (!requireConnection) vertx.setTimer(FIRST_ATTEMPT_MS) { startPromise.tryComplete() }
+    }
+
+    private fun sessionConfig(): Config {
+        val json = JsonObject().put("mode", mode)
+        if (endpoints.isNotEmpty()) json.put("connect", JsonObject().put("endpoints", JsonArray(endpoints)))
+        return Config.fromJson(json.encode())
+    }
+
+    private fun declare(
+        session: Session, allowFilters: List<String>, subscriptionFilters: List<String>, subscriptionKeys: List<KeyExpr>
+    ): AutoCloseable {
+        val queryHandler = ZenohQueryHandler(
+            brokerId, localPrefix, remotePrefix, allowFilters, ::isAllowed, currentValueStores, queryLimits, logger
+        )
+        try {
+            val subscribers = subscriptionKeys.mapIndexed { index, key ->
+                // Zenoh delivers a sample once per matching subscriber, so only the first matching one handles it
+                val isOwner = { topic: String ->
+                    subscriptionFilters.size == 1 || subscriptionFilters.indexOfFirst { TopicTree.matches(it, topic) } == index
+                }
+                session.declareSubscriber(key, Callback<Sample> { sample -> handleSample(sample, isOwner) })
+            }
+            val queryables = subscriptionKeys.mapIndexed { index, key ->
+                // Zenoh hands a query to every queryable it overlaps, but the first one answers for all filters
+                session.declareQueryable(key, Callback<Query> { query ->
+                    if (subscriptionKeys.indexOfFirst { it.intersects(query.keyExpr) } == index) queryHandler.handle(query)
+                    else query.close()
+                })
+            }
+            return AutoCloseable {
+                subscribers.forEach { it.close() }
+                queryables.forEach { it.close() }
+                // Before the session, so that the open queries still get an answer
+                queryHandler.close()
+            }
+        } catch (error: Exception) {
+            queryHandler.close()
+            throw error
         }
     }
 
@@ -131,14 +144,7 @@ class MessageBusZenoh(
 
     override fun stop(stopPromise: Promise<Void>) {
         vertx.executeBlocking(Callable<Void?> {
-            subscribers.forEach { it.close() }
-            subscribers.clear()
-            queryables.forEach { it.close() }
-            queryables.clear()
-            // Before the session, so that the open queries still get an answer
-            queryHandler?.close()
-            session?.close()
-            session = null
+            connection?.close()
             null
         }).onComplete { stopPromise.complete() }
     }
@@ -149,6 +155,7 @@ class MessageBusZenoh(
     }
 
     override fun publishMessageToBus(message: BrokerMessage) {
+        val session = connection?.session ?: return
         if (!isAllowed(message.topicName)) return
         val zenohKey = ZenohTopicMapper.mapToZenohKey(message.topicName, localPrefix, remotePrefix) ?: return
         remember(message.messageUuid)
@@ -159,7 +166,7 @@ class MessageBusZenoh(
                 reliability = Reliability.RELIABLE
                 attachment = ZBytes.from(ZenohMessageEnvelope.encode(brokerId, message))
             }
-            session?.put(KeyExpr.tryFrom(zenohKey), ZBytes.from(message.payload), options)
+            session.put(KeyExpr.tryFrom(zenohKey), ZBytes.from(message.payload), options)
         } catch (error: Exception) {
             publishWarning.warn { "Failed to publish [${message.topicName}] to Zenoh: ${error.message}" }
         }
@@ -197,6 +204,8 @@ class MessageBusZenoh(
 
     private companion object {
         const val DEFAULT_REMOTE_PREFIX = "monstermq/mqtt"
+        const val FIRST_ATTEMPT_MS = 5_000L
+        val PROTOCOLS = setOf("tcp", "udp", "tls", "quic", "ws", "serial", "unixsock-stream", "unixpipe", "vsock")
 
         /** Retained messages come first, so they win over the last values of the archive groups. */
         fun deployedStores(): List<IMessageStore> = listOfNotNull(Monster.getRetainedStore()) +

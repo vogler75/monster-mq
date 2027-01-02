@@ -1,6 +1,7 @@
 package at.rocworks
 
 import at.rocworks.bus.MessageBusZenoh
+import at.rocworks.bus.ZenohConnection
 import at.rocworks.bus.ZenohMessageEnvelope
 import at.rocworks.data.BrokerMessage
 import at.rocworks.handlers.ArchiveGroup
@@ -39,9 +40,11 @@ import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.logging.Handler
+import java.util.logging.Level
 import java.util.logging.LogRecord
 import java.util.logging.Logger
 
@@ -71,15 +74,24 @@ class MessageBusZenohTest {
         val port = ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { it.localPort }
         endpoint = "tcp/127.0.0.1:$port"
         return try {
-            Zenoh.open(Config.fromJson(JsonObject()
-                .put("mode", "router")
-                .put("listen", JsonObject().put("endpoints", JsonArray().add(endpoint)))
-                .put("scouting", JsonObject().put("multicast", JsonObject().put("enabled", false)))
-                .encode()))
+            openRouterAt(endpoint)
         } catch (error: ZError) {
             // Another process can take the free port before the router opens it
             if (attempts > 1) openRouter(attempts - 1) else throw error
         }
+    }
+
+    private fun openRouterAt(endpoint: String): Session = Zenoh.open(Config.fromJson(JsonObject()
+        .put("mode", "router")
+        .put("listen", JsonObject().put("endpoints", JsonArray().add(endpoint)))
+        .put("scouting", JsonObject().put("multicast", JsonObject().put("enabled", false)))
+        .encode()))
+
+    private fun deploy(bus: MessageBusZenoh): String =
+        vertx.deployVerticle(bus).toCompletionStage().toCompletableFuture().get(20, TimeUnit.SECONDS)
+
+    private fun undeploy(deploymentId: String) {
+        vertx.undeploy(deploymentId).toCompletionStage().toCompletableFuture().get(20, TimeUnit.SECONDS)
     }
 
     @After
@@ -110,9 +122,9 @@ class MessageBusZenohTest {
             .put("Queries", queries)) { stores }
         val messages = CopyOnWriteArrayList<BrokerMessage>()
         bus.subscribeToMessageBus { messages.add(it) }
-        val deploymentId = vertx.deployVerticle(bus).toCompletionStage().toCompletableFuture().get(20, TimeUnit.SECONDS)
+        val deploymentId = deploy(bus)
         val bridge = Bridge(bus, messages)
-        bridge.undeploy = { vertx.undeploy(deploymentId).toCompletionStage().toCompletableFuture().get(20, TimeUnit.SECONDS) }
+        bridge.undeploy = { undeploy(deploymentId) }
         if (probeKey != null) {
             await("subscription of $name") {
                 put(probeKey, "")
@@ -179,7 +191,7 @@ class MessageBusZenohTest {
     private fun captureWarnings(block: (List<String>) -> Unit) {
         val warnings = CopyOnWriteArrayList<String>()
         val handler = object : Handler() {
-            override fun publish(record: LogRecord) { warnings.add(record.message) }
+            override fun publish(record: LogRecord) { if (record.level == Level.WARNING) warnings.add(record.message) }
             override fun flush() {}
             override fun close() {}
         }
@@ -553,6 +565,107 @@ class MessageBusZenohTest {
             val config = JsonObject().put("Queries", JsonObject().put(name, 0))
             val error = assertThrows(IllegalArgumentException::class.java) { MessageBusZenoh("a", config) }
             assertTrue(error.message, error.message!!.contains("Zenoh.Queries.$name"))
+        }
+    }
+
+    @Test
+    fun `the broker starts without a router and connects later`() {
+        router.close()
+        captureWarnings { warnings ->
+            val bridge = startBridge("a", null, stores = listOf(store("stored")))
+            bridge.bus.publishMessageToBus(message("lost"))
+            assertEquals(1, warnings.count { it.contains("Unable to open the Zenoh session") })
+
+            router = openRouterAt(endpoint)
+            val keys = CopyOnWriteArrayList<String>()
+            router.declareSubscriber(KeyExpr.tryFrom("**"), Callback<Sample> { keys.add(it.keyExpr.toString()) })
+            await("the connection") {
+                put("r/$PROBE", "")
+                bridge.sawProbe()
+            }
+            bridge.bus.publishMessageToBus(message("sent"))
+            await("the message") { "r/sent" in keys }
+            assertFalse("r/lost" in keys)
+            assertEquals(listOf("stored"), query("r/stored").topics)
+            // Retries are not logged one by one
+            assertEquals(warnings.toString(), 1, warnings.size)
+        }
+    }
+
+    @Test
+    fun `the bridge survives a restart of the router`() {
+        val bridge = startBridge("a", "r/$PROBE", stores = listOf(store("stored")))
+        captureWarnings { warnings ->
+            router.close()
+            await("the warning") { warnings.any { it.contains("lost the connection") } }
+            bridge.bus.publishMessageToBus(message("lost"))
+
+            router = openRouterAt(endpoint)
+            await("the connection") {
+                put("r/back", "v")
+                "back" in bridge.topics
+            }
+            val keys = CopyOnWriteArrayList<String>()
+            router.declareSubscriber(KeyExpr.tryFrom("r/sent"), Callback<Sample> { keys.add(it.keyExpr.toString()) })
+            await("the message") {
+                bridge.bus.publishMessageToBus(message("sent"))
+                keys.isNotEmpty()
+            }
+            assertEquals(listOf("stored"), query("r/stored").topics)
+            assertEquals(warnings.toString(), 1, warnings.size)
+        }
+    }
+
+    @Test
+    fun `stopping the broker ends the connection attempts`() {
+        router.close()
+        val bridge = startBridge("a", null)
+        bridge.undeploy()
+        router = openRouterAt(endpoint)
+        // The next attempt would follow after one second
+        Thread.sleep(2_000)
+        assertEquals(0, router.info().peersZid().size)
+        assertTrue(Thread.getAllStackTraces().keys.none { it.name == "zenoh-connection" })
+    }
+
+    @Test
+    fun `a session that opens while the broker stops is closed`() {
+        val opening = CountDownLatch(1)
+        val stopped = CountDownLatch(1)
+        lateinit var opened: Session
+        val connection = ZenohConnection("test", open = {
+            opening.countDown()
+            // As the native code does, this ignores an interrupt
+            while (stopped.count > 0) try { stopped.await() } catch (_: InterruptedException) { }
+            Zenoh.open(Config.fromJson("""{"mode": "client", "connect": {"endpoints": ["$endpoint"]}}""")).also { opened = it }
+        }, setUp = { throw AssertionError("The session must not be used") }, Logger.getAnonymousLogger())
+        val start = connection.start()
+        assertTrue(opening.await(5, TimeUnit.SECONDS))
+        connection.close()
+        assertTrue(start.failed())
+        stopped.countDown()
+        await("the end of the attempt") { Thread.getAllStackTraces().keys.none { it.name == "zenoh-connection" } }
+        assertTrue(opened.isClosed())
+        assertNull(connection.session)
+    }
+
+    @Test
+    fun `an unreachable router stops the start only with RequireConnection`() {
+        router.close()
+        val config = JsonObject().put("Mode", "client").put("Connect", JsonArray().add(endpoint)).put("RequireConnection", true)
+        assertThrows(ExecutionException::class.java) { deploy(MessageBusZenoh("a", config)) }
+        await("the end of the attempts") { Thread.getAllStackTraces().keys.none { it.name == "zenoh-connection" } }
+        router = openRouterAt(endpoint)
+    }
+
+    @Test
+    fun `an invalid configuration fails at once`() {
+        listOf("127.0.0.1:7447", "tcp/", "http/127.0.0.1:7447").forEach { invalid ->
+            listOf("client", "peer").forEach { mode ->
+                assertThrows("$mode $invalid", Exception::class.java) {
+                    deploy(MessageBusZenoh("a", JsonObject().put("Mode", mode).put("Connect", JsonArray().add(invalid))))
+                }
+            }
         }
     }
 

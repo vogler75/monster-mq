@@ -125,6 +125,12 @@
           "default": [],
           "description": "Explicit Zenoh endpoints (e.g. tcp/192.168.1.10:7447); required in client mode and optional in peer mode"
         },
+        "RequireConnection": {
+          "type": "boolean",
+          "title": "Require Connection",
+          "default": false,
+          "description": "Stop the broker if the first attempt to open the Zenoh session fails. By default the broker starts without Zenoh and tries again in the background"
+        },
         "RemotePrefix": {
           "type": "string",
           "title": "Remote Prefix",
