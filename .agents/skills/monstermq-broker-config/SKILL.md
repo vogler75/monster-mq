@@ -74,7 +74,7 @@ Zenoh:
   RemotePrefix: "monstermq/mqtt"
   LocalPrefix: ""
   Publish:
-    CongestionControl: QOS    # QOS | DROP | BLOCK (QOS: QoS 0 drops, QoS 1/2 waits until the queue is full)
+    CongestionControl: QOS    # QOS | DROP | BLOCK (QOS: QoS 0 drops, QoS 1/2 waits, but not long for a single slow node)
     MaxQueued: 100000         # Messages waiting for a slow or interrupted connection; more are dropped
     MaxQueuedMb: 64
   Queries:                    # Limits for Zenoh current-value queries

@@ -35,8 +35,8 @@ Zenoh:
   Deduplication:
     CacheSize: 100000
     TtlSeconds: 300
-  # QOS: on a congested link, QoS 0 is dropped and QoS 1 and 2 wait in a bounded queue. If it is full, slow nodes
-  # can lose QoS 1 and 2 messages too
+  # QOS: on a congested link, QoS 0 is dropped and QoS 1 and 2 wait in a bounded queue. If it is full or
+  # messages wait for more than 9 seconds, slow nodes can lose QoS 1 and 2 messages too
   Publish:
     CongestionControl: QOS
     MaxQueued: 100000

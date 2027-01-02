@@ -19,7 +19,6 @@ import io.zenoh.handlers.Callback
 import io.zenoh.keyexpr.KeyExpr
 import io.zenoh.pubsub.PutOptions
 import io.zenoh.qos.CongestionControl
-import io.zenoh.qos.Priority
 import io.zenoh.qos.Reliability
 import io.zenoh.sample.Sample
 import io.zenoh.sample.SampleKind
@@ -205,14 +204,13 @@ class MessageBusZenoh(
         sender.offer(ZenohSender.Item(zenohKey, message, onSent = onSent))
     }
 
-    private fun send(item: ZenohSender.Item, control: CongestionControl, importance: Priority): Boolean {
+    private fun send(item: ZenohSender.Item, control: CongestionControl): Boolean {
         try {
             val session = connection?.session ?: return false
             val options = PutOptions().apply {
                 encoding = Encoding.APPLICATION_OCTET_STREAM
                 reliability = Reliability.RELIABLE
                 congestionControl = control
-                priority = importance
                 attachment = ZBytes.from(ZenohMessageEnvelope.encode(brokerId, instanceId, item.message))
             }
             session.put(KeyExpr.tryFrom(item.key), ZBytes.from(item.message.payload), options)

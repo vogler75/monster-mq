@@ -3,7 +3,6 @@ package at.rocworks.bus
 import at.rocworks.data.BrokerMessage
 import io.vertx.core.json.JsonObject
 import io.zenoh.qos.CongestionControl
-import io.zenoh.qos.Priority
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -23,7 +22,7 @@ internal class ZenohSender(
     private val logger: Logger,
     private val link: Link,
     private val maxBlockMs: Long,
-    private val send: (Item, CongestionControl, Priority) -> Boolean
+    private val send: (Item, CongestionControl) -> Boolean
 ) {
     class Limits(config: JsonObject) {
         private val congestionControl: String = config.getString("CongestionControl", "QOS").uppercase()
@@ -141,11 +140,8 @@ internal class ZenohSender(
                 }
                 if (isDroppable && isTooOld && !mayDrop) return drop(item)
                 val control = if (mayDrop) CongestionControl.DROP else configured
-                // Zenoh sends the priorities independently of each other, so QoS 1 and 2 messages need not wait for the other ones
-                val isSeparate = isDroppable && limits.sparesOtherNodes && link.isShared && slowNodes.isSeparate(item.ageMs)
-                val priority = if (isSeparate) Priority.DATA_LOW else Priority.DATA
                 val start = System.nanoTime()
-                if (!send(item, control, priority)) return
+                if (!send(item, control)) return
                 val durationMs = elapsedMs(start)
                 // Zenoh waits for one link after the other
                 val timeouts = (durationMs / maxBlockMs).toInt()
@@ -163,7 +159,7 @@ internal class ZenohSender(
             slowNodes.waitAgain()
             if (isTooOld || isClosing) {
                 // There can be a node that Zenoh has not announced
-                if (!isClosing) send(item, configured, Priority.DATA)
+                if (!isClosing) send(item, configured)
                 return drop(item)
             }
             Thread.sleep(LINK_POLL_MS)

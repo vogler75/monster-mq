@@ -1048,7 +1048,7 @@ class MessageBusZenohTest {
         .put("listen", JsonObject().put("endpoints", JsonArray().add(endpoint))).encode())).also(closeables::add)
 
     @Test
-    fun `a node that is only too slow for QoS 0 does not hold up the others`() {
+    fun `the others get every message although a node is always too slow`() {
         router.close()
         router = openPeer(endpoint)
         val slowPort = ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { it.localPort }
@@ -1073,8 +1073,9 @@ class MessageBusZenohTest {
             maxDelay = maxOf(maxDelay, index - healthy.size)
         }
         await("all messages") { healthy.toSet().containsAll(topics) }
-        assertTrue("The healthy node was $maxDelay messages behind", maxDelay < 6_000)
-        await("the QoS 1 messages") { slow.toSet().containsAll(topics.filterIndexed { index, _ -> index % 4 == 0 }) }
+        // The sender waits for 9 seconds before the slow node loses messages
+        assertTrue("The healthy node was $maxDelay messages behind", maxDelay < 13_000)
+        assertTrue("The slow node got ${slow.size} messages", slow.size < topics.size)
     }
 
     @Test

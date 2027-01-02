@@ -3,7 +3,6 @@ package at.rocworks.bus
 import at.rocworks.data.BrokerMessage
 import io.vertx.core.json.JsonObject
 import io.zenoh.qos.CongestionControl
-import io.zenoh.qos.Priority
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -43,7 +42,7 @@ class ZenohSenderTest {
     private lateinit var sender: ZenohSender
 
     private fun start(limits: JsonObject) {
-        sender = ZenohSender(ZenohSender.Limits(limits), logger, link, maxBlockMs = 60_000) { item, _, _ ->
+        sender = ZenohSender(ZenohSender.Limits(limits), logger, link, maxBlockMs = 60_000) { item, _ ->
             sending.countDown()
             congestion.await()
             sent.add(item.key)
@@ -55,13 +54,10 @@ class ZenohSenderTest {
     }
 
     /** @param send what Zenoh does with a message, in addition to taking it */
-    private fun startWith(maxBlockMs: Long = 60_000, maxQueued: Int = 100_000, send: (String, CongestionControl) -> Unit = { _, _ -> }) =
-        startWithPriority(maxBlockMs, maxQueued) { key, control, _ -> send(key, control) }
-
-    private fun startWithPriority(maxBlockMs: Long = 60_000, maxQueued: Int = 100_000, send: (String, CongestionControl, Priority) -> Unit) {
-        sender = ZenohSender(ZenohSender.Limits(JsonObject().put("MaxQueued", maxQueued)), logger, link, maxBlockMs) { item, control, priority ->
+    private fun startWith(maxBlockMs: Long = 60_000, maxQueued: Int = 100_000, send: (String, CongestionControl) -> Unit = { _, _ -> }) {
+        sender = ZenohSender(ZenohSender.Limits(JsonObject().put("MaxQueued", maxQueued)), logger, link, maxBlockMs) { item, control ->
             sent.add(item.key)
-            send(item.key, control, priority)
+            send(item.key, control)
             true
         }
         sender.start()
@@ -227,7 +223,7 @@ class ZenohSenderTest {
     }
 
     @Test
-    fun `messages wait for a slow node while the queue has room`() {
+    fun `a burst waits for a slow node while the queue has room`() {
         val controls = CopyOnWriteArrayList<CongestionControl>()
         val (published, accepted) = overload(seconds = 5, maxQueued = 100_000, controls)
         assertEquals(published, accepted)
@@ -248,27 +244,15 @@ class ZenohSenderTest {
     }
 
     @Test
-    fun `QoS 0 messages for a slow node do not delay the others`() {
-        link.isShared = true
-        // The slow node needs 1 ms for a message, and Zenoh can drop QoS 0 messages only if they are separate
-        var behindMs = 0L
-        val priorities = CopyOnWriteArrayList<Pair<String, Priority>>()
-        startWithPriority { key, control, priority ->
-            priorities.add(key to priority)
-            if (priority == Priority.DATA) behindMs++
-            if (control == CongestionControl.BLOCK) { Thread.sleep(behindMs); behindMs = 0 }
-        }
-        val start = System.nanoTime()
-        var published = 0
-        while (System.nanoTime() - start < TimeUnit.SECONDS.toNanos(8)) {
-            while (published < (System.nanoTime() - start) / 500_000) { offer("$published", qos = if (published % 20 == 0) 1 else 0); published++ }
-            Thread.sleep(1)
-        }
-        assertTrue("${sent.size} of $published", sent.size > published - 500)
-        assertEquals((0 until sent.size).map { "$it" }, sent.toList())
-        val separate = priorities.filter { it.second == Priority.DATA_LOW }
-        assertTrue(separate.isNotEmpty() && separate.all { it.first.toInt() % 20 != 0 })
-        assertEquals(0, sender.droppedCount)
+    fun `only the slow node loses messages if they wait for too long`() {
+        val controls = CopyOnWriteArrayList<CongestionControl>()
+        // The oldest message waits for 9 seconds after 12
+        val (published, accepted) = overload(seconds = 14, maxQueued = 100_000, controls)
+        assertEquals(published, accepted)
+        val waited = controls.takeWhile { it == CongestionControl.BLOCK }.size
+        assertTrue("$waited of ${controls.size}", waited in 4_000..7_000)
+        assertTrue(controls.size > waited && controls.drop(waited).all { it == CongestionControl.DROP })
+        assertTrue("$warnings", warnings.any { it.contains("Slow nodes lose some") })
     }
 
     @Test

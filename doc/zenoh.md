@@ -213,8 +213,7 @@ passwords, keys or endpoint parameters.
 
 ## Delivery
 
-Each broker delivers a message once, and the messages of one publisher keep their order, except between QoS 0
-and the others for a minute after a node was [too slow](#congestion-and-interruptions). Two equal puts of a
+Each broker delivers a message once, and the messages of one publisher keep their order. Two equal puts of a
 native application are two messages.
 
 Received messages go to local subscribers, retained store, archives and queues, but not back to Zenoh. MQTT
@@ -247,17 +246,15 @@ Zenoh:
 |---|---|
 | `DROP` | Zenoh discards the messages for this node, and nobody is told. |
 | `BLOCK` | The sender waits. So a slow node delays the messages for all other nodes. Zenoh closes the link to a node that takes nothing for 5 seconds and then connects again. |
-| `QOS` | `DROP` for QoS 0 and `BLOCK` for QoS 1 and 2, as long as the queue has room. If it is full and there can be several nodes, `DROP` applies to all messages until less is published than the slowest node can take, but for at most 10 minutes, so that only slow nodes lose some. The log shows when this starts and ends. |
+| `QOS` | `DROP` for QoS 0 and `BLOCK` for QoS 1 and 2, at first. If the queue is full or messages wait for more than 9 seconds, and there can be several nodes, `DROP` applies to all messages until less is published than the slowest node can take, but for at most 10 minutes, so that only slow nodes lose some. The log shows when this starts and ends. |
 
 - **Queue:** while the sender waits, up to `MaxQueued` messages or `MaxQueuedMb` megabytes are kept. Further
   ones are dropped, and the log shows their number. QoS 0 messages use at most half of this space.
-- **Slow nodes:** with `QOS`, if messages wait for more than 3 seconds and there can be several nodes, Zenoh
-  sends QoS 0 separately for a minute, and again when needed. Then a slow node only loses QoS 0 messages and does
-  not delay the others any more, but QoS 0 messages can arrive before or after the QoS 1 and 2 messages of the same
-  publisher. The log shows this at most every 10 minutes.
-- **Nodes that are even too slow for QoS 1 and 2** delay the messages for all others until the queue is full,
-  which can take minutes. In this time, QoS 0 messages that wait for more than 10 seconds are dropped for all
-  nodes. If current values are more important than complete ones, set `DROP` or a smaller `MaxQueuedMb`.
+- **Slow nodes:** with `QOS`, a burst reaches all nodes, also the slow ones. A node that is always too slow delays
+  the messages for all others by about 10 seconds, or 25 behind a router. Then only this node loses messages, with
+  any QoS, and the others catch up within one or two minutes. QoS 0 messages that wait for more than 10 seconds
+  before that are dropped for all nodes. The broker tries to wait for the node again after 10 minutes at the latest.
+  If current values are more important than complete ones, set `DROP`.
 - **Interruption:** without a connection to any other node, also after the start, messages wait for up to 30
   seconds, or for up to 10 seconds if `DROP` applies to them. Older ones are dropped, and the log shows their
   number when there is a connection. The waiting ones are sent 2 seconds after the first node is connected, so
@@ -273,17 +270,6 @@ Zenoh:
 If you use a router, connect the brokers in client mode. Then the sender waits for the router for up to 15
 seconds instead of 5, and the router first gives up a slow node behind it. Brokers in peer mode can lose
 messages for the other nodes in this time.
-
-A router has its own small queue for each node and also waits if it is full. So with `QOS`, a slow node behind a
-router can permanently delay the messages for all others by 20 seconds or more, and more than half of the QoS 0
-messages can be lost for all nodes. A larger queue in the configuration of the router helps, but is not always
-enough. The brokers use this size themselves:
-
-```json5
-transport: { link: { tx: { queue: { size: { data: 16 } } } } }
-```
-
-If a node behind a router is always too slow, use `DROP`. Then only this node loses messages, but with any QoS.
 
 The operating system buffers megabytes for each connection. A link with less than about 300 KB/s can
 therefore look as if it took nothing for 5 seconds. Use a smaller buffer for such links:

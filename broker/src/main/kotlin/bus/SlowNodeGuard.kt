@@ -5,10 +5,8 @@ import java.util.logging.Logger
 
 /**
  * Decides when Zenoh may drop messages for a slow node. Otherwise Zenoh waits until the slowest node has taken a
- * message, and the messages for all other nodes wait as well. That is right as long as they fit into the queue. But if
- * it is full, only the slow nodes shall lose messages, and not all of them. QoS 0 messages do not have to fill the
- * queue for this. They only need a way of their own, so that Zenoh can drop them without delaying the other ones. Not
- * thread-safe.
+ * message, and the messages for all other nodes wait as well. That is right for a burst. But if the queue is full or
+ * the messages wait for too long, only the slow nodes shall lose messages, and not all of them. Not thread-safe.
  */
 internal class SlowNodeGuard(
     private val logger: Logger,
@@ -16,8 +14,6 @@ internal class SlowNodeGuard(
 ) {
     private var waitsSince = clockMs()
     private var dropsSince: Long? = null
-    private var separateUntil = waitsSince
-    private val separateWarning = RateLimitedWarning(logger, intervalMs = 600_000)
     /** What the slowest node has taken before messages were dropped for it, in bytes per millisecond. */
     private var slowestSpeed = 0.0
     /** When the slowest node would be done with all messages that were sent since then. */
@@ -36,7 +32,7 @@ internal class SlowNodeGuard(
         val since = dropsSince
         if (since == null) {
             val waitedMs = minOf(ageMs, now - waitsSince)
-            if (!isFull || waitedMs <= MAX_BURST_MS) return false
+            if (waitedMs <= if (isFull) MAX_BURST_MS else MAX_DELAY_MS) return false
             slowestSpeed = sentBytes.toDouble() / waitedMs
             // The slowest node is already catching up
             if (publishedBytes.toDouble() / ageMs <= slowestSpeed) return false
@@ -66,35 +62,20 @@ internal class SlowNodeGuard(
         return false
     }
 
-    /**
-     * Whether a QoS 0 message shall not wait for QoS 1 and 2 messages in front of it. Then it can arrive before or
-     * after them, so this is only for the case that messages have been waiting for too long.
-     */
-    fun isSeparate(ageMs: Long): Boolean {
-        val now = clockMs()
-        val isLate = minOf(ageMs, now - waitsSince) > MAX_BURST_MS
-        if (isLate && now >= separateUntil) {
-            separateUntil = now + SEPARATE_MS
-            separateWarning.warn { "Zenoh is too slow for the published messages. For a minute, slow nodes lose QoS 0 messages first, and these keep no order with the other ones" }
-        }
-        return now < separateUntil
-    }
-
     /** No message may be dropped until the next ones have been waiting for too long. */
     fun waitAgain() {
         waitsSince = clockMs()
         dropsSince = null
-        separateUntil = waitsSince
     }
 
     private companion object {
         // A single burst that is larger than the queue should be over by then
         const val MAX_BURST_MS = 3_000L
+        // Shorter than the time after which QoS 0 messages are dropped for all nodes
+        const val MAX_DELAY_MS = 9_000L
         const val MAX_BEHIND_MS = 30_000.0
         // The node can have become faster in the meantime, and nobody knows
         const val MAX_DROP_MS = 600_000L
-        // Not longer than needed after a single burst, because of the order
-        const val SEPARATE_MS = 60_000L
         const val CATCH_UP_SPEED = 1.25
         const val MIN_MEASURED_MS = 10_000L
         const val MAX_AHEAD_MS = 20.0

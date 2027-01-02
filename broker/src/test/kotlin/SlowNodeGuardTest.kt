@@ -26,9 +26,14 @@ class SlowNodeGuardTest {
         guard.mayDrop(ageMs, sentBytes = ageMs * 100, publishedBytes = ageMs * publishedPerMs, isFull)
 
     @Test
-    fun `messages wait for the slowest node until the queue is full`() {
+    fun `messages wait for the slowest node until the queue is full or they are too old`() {
         now = 100_000
-        assertFalse(mayDrop(ageMs = 90_000, isFull = false))
+        assertFalse(mayDrop(ageMs = 9_000, isFull = false))
+        assertTrue(mayDrop(ageMs = 9_001, isFull = false))
+
+        logs.clear()
+        guard.waitAgain()
+        now += 100_000
         // A burst that is larger than the queue
         assertFalse(mayDrop(ageMs = 3_000, isFull = true))
         assertEquals(emptyList<String>(), logs)
@@ -42,6 +47,7 @@ class SlowNodeGuardTest {
     fun `no message is dropped while the slowest node catches up`() {
         now = 100_000
         assertFalse(mayDrop(ageMs = 31_000, isFull = true, publishedPerMs = 99))
+        assertFalse(mayDrop(ageMs = 31_000, isFull = false, publishedPerMs = 99))
         assertTrue(mayDrop(ageMs = 31_000, isFull = true, publishedPerMs = 101))
     }
 
@@ -57,22 +63,6 @@ class SlowNodeGuardTest {
         // Neither if messages were dropped before
         guard.waitAgain()
         assertFalse(mayDrop(ageMs = 30_000, isFull = true))
-    }
-
-    @Test
-    fun `QoS 0 messages are separate after others have been waiting for too long`() {
-        now = 100_000
-        assertFalse(guard.isSeparate(ageMs = 3_000))
-        assertTrue(guard.isSeparate(ageMs = 3_001))
-        now += 59_999
-        assertTrue(guard.isSeparate(ageMs = 0))
-        now += 1
-        assertFalse(guard.isSeparate(ageMs = 0))
-        assertTrue(logs.toString(), logs.single().contains("slow nodes lose QoS 0 messages first"))
-        // Messages that are old because of an interruption keep their order
-        assertTrue(guard.isSeparate(ageMs = 5_000))
-        guard.waitAgain()
-        assertFalse(guard.isSeparate(ageMs = 30_000))
     }
 
     /** Publishes for some time and returns how long messages may be dropped. */
