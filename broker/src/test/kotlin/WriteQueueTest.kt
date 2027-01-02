@@ -64,5 +64,8 @@ class WriteQueueTest {
         queue.add(3)
         assertThrows(IllegalStateException::class.java) { queue.add(4) }
         assertEquals("2", queue.capacityLabel)
+        assertTrue(queue.isFull)
+        queue.add(4, isForced = true)
+        assertEquals(3, queue.size)
     }
 }

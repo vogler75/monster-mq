@@ -408,6 +408,11 @@ class Monster(args: Array<String>) {
         fun getMessageQueueSize(): Int = messageQueueSize
 
         @Volatile
+        private var acknowledgeAfterWrite: Boolean = true
+        @JvmStatic
+        fun isAcknowledgeAfterWrite(): Boolean = acknowledgeAfterWrite
+
+        @Volatile
         private var databaseBatchSize: Int = 4000
         @JvmStatic
         fun getDatabaseBatchSize(): Int = databaseBatchSize
@@ -908,6 +913,12 @@ MORE INFO:
                         logger.warning("Config: Queues.MessageQueueSize read failed: ${e.message}")
                         0
                     }
+                    acknowledgeAfterWrite = try {
+                        queuesConfig.getBoolean("AcknowledgeAfterWrite", true)
+                    } catch (e: Exception) {
+                        logger.warning("Config: Queues.AcknowledgeAfterWrite read failed: ${e.message}")
+                        true
+                    }
                     databaseBatchSize = try {
                         queuesConfig.getInteger("DatabaseBatchSize", 4000)
                     } catch (e: Exception) {
@@ -921,7 +932,7 @@ MORE INFO:
                         4000
                     }
                 }
-                logger.fine("Config: Queue sizes - Subscription=$subscriptionQueueSize, Message=$messageQueueSize, DatabaseBatchSize=$databaseBatchSize, MessageCacheSize=$messageCacheSize")
+                logger.fine("Config: Queue sizes - Subscription=$subscriptionQueueSize, Message=$messageQueueSize, DatabaseBatchSize=$databaseBatchSize, MessageCacheSize=$messageCacheSize, AcknowledgeAfterWrite=$acknowledgeAfterWrite")
 
                 // Read bulk messaging configuration
                 configJson.getJsonObject("BulkMessaging", JsonObject()).let { bulkConfig ->

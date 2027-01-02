@@ -40,6 +40,9 @@ class QueueStoreMongoDB(
 
     private val collectionName = "messagequeue"
 
+    private companion object {
+        const val MAX_DOCUMENT_BYTES = 16 shl 20
+    }
 
     override fun getType(): QueueStoreType = QueueStoreType.MONGODB
 
@@ -85,6 +88,10 @@ class QueueStoreMongoDB(
         logger.info("MongoDB connection released.")
     }
 
+    /** The names and the small fields need less than 1 KiB. */
+    private fun documentSize(message: BrokerMessage, clientId: String): Int =
+        message.payload.size + 1024 + listOf(message.topicName, clientId, message.clientId).sumOf { it.toByteArray().size }
+
     private fun nextMsgIds(count: Int): LongRange {
         if (count <= 0) return LongRange.EMPTY
         val result = countersCollection.findOneAndUpdate(
@@ -105,12 +112,17 @@ class QueueStoreMongoDB(
         if (messages.isEmpty()) return
 
         try {
-            val totalRows = messages.sumOf { it.second.size }
+            // MongoDB can never store a larger document. The write would fail forever, and all later messages would wait
+            val (valid, tooLarge) = messages.partition { (message, clientIds) -> clientIds.all { documentSize(message, it) <= MAX_DOCUMENT_BYTES } }
+            tooLarge.forEach { (message, clientIds) ->
+                logger.severe("Message for [${message.topicName}] with ${message.payload.size} bytes is too large for the queue and will be LOST for ${clientIds.size} clients")
+            }
+            val totalRows = valid.sumOf { it.second.size }
             if (totalRows == 0) return
 
             val msgIds = nextMsgIds(totalRows).iterator()
             val docs = mutableListOf<Document>()
-            messages.forEach { (message, clientIds) ->
+            valid.forEach { (message, clientIds) ->
                 clientIds.forEach { clientId ->
                     docs.add(Document(mapOf(
                         "msg_id" to msgIds.nextLong(),
@@ -133,6 +145,7 @@ class QueueStoreMongoDB(
             }
         } catch (e: Exception) {
             logger.warning("Error enqueuing messages: ${e.message} [${Utils.getCurrentFunctionName()}]")
+            throw e // The caller repeats the write
         }
     }
 

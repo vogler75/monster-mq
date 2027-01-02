@@ -322,6 +322,12 @@
           "default": 0,
           "description": "Queue capacity for outbound client message queue operations (default: 0, unbounded). Set a positive value for a bounded in-memory queue."
         },
+        "AcknowledgeAfterWrite": {
+          "type": "boolean",
+          "title": "Acknowledge After Write",
+          "default": true,
+          "description": "Send the acknowledgement of a QoS 1 or 2 message (PUBACK or PUBREC) after the message is written to the queue store for all persistent sessions that need it. With false, it is sent at once: this is faster, but messages can be lost when the broker fails or its message queue is full."
+        },
         "DatabaseBatchSize": {
           "type": "integer",
           "title": "Database Batch Size",

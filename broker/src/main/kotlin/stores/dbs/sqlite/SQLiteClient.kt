@@ -3,6 +3,7 @@ package at.rocworks.stores.sqlite
 import at.rocworks.Utils
 import io.vertx.core.Future
 import io.vertx.core.Vertx
+import io.vertx.core.eventbus.DeliveryOptions
 import io.vertx.core.json.JsonArray
 import io.vertx.core.json.JsonObject
 import java.sql.Connection
@@ -20,6 +21,11 @@ import java.util.concurrent.TimeUnit
  */
 class SQLiteClient(private val vertx: Vertx, private val dbPath: String) {
     private val logger = Utils.getLogger(this::class.java)
+
+    private companion object {
+        // The SQLiteVerticle waits up to 60 s for a locked database and tries three times. Other statements can be first
+        const val BATCH_TIMEOUT_MS = 600_000L
+    }
 
     /** Connection path resolved at construction time when the working directory is correct. */
     private val connectionPath: String = SQLiteDatabasePath.connectionPath(dbPath)
@@ -126,14 +132,14 @@ class SQLiteClient(private val vertx: Vertx, private val dbPath: String) {
      /**
       * Execute batch updates (multiple statements with different parameters)
       */
-     fun executeBatch(sql: String, batchParams: JsonArray): Future<JsonArray> {
+     fun executeBatch(sql: String, batchParams: JsonArray, timeoutMs: Long = DeliveryOptions.DEFAULT_TIMEOUT): Future<JsonArray> {
          val request = JsonObject()
              .put("dbPath", dbPath)
              .put("sql", sql)
              .put("batchParams", batchParams)
  
          return vertx.eventBus()
-             .request<JsonObject>(SQLiteVerticle.EB_EXECUTE_BATCH, request)
+             .request<JsonObject>(SQLiteVerticle.EB_EXECUTE_BATCH, request, DeliveryOptions().setSendTimeout(timeoutMs))
              .map { message ->
                  val response = message.body()
                  if (response.getBoolean("success", false)) {
@@ -159,6 +165,16 @@ class SQLiteClient(private val vertx: Vertx, private val dbPath: String) {
              JsonArray()
          }
      }
+
+     /**
+      * As executeBatchSync, but throws an exception if the batch is not committed, and waits longer than the
+      * SQLiteVerticle tries: a batch without a result can still be committed later, and the caller repeats it.
+      */
+     fun executeBatchAndWait(sql: String, batchParams: JsonArray): JsonArray =
+         executeBatch(sql, batchParams, BATCH_TIMEOUT_MS)
+             .toCompletionStage()
+             .toCompletableFuture()
+             .get()
 
     /**
      * Initialize database with multiple SQL statements

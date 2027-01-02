@@ -38,6 +38,7 @@ The ArchiveGroups and KafkaServer sections document record fields from the confi
 |---|---|---|---|
 | `Queues.SubscriptionQueueSize` | integer | `0` | Queue capacity for subscription add/delete operations (default: 0, unbounded). Set a positive value for a bounded in-memory queue. |
 | `Queues.MessageQueueSize` | integer | `0` | Queue capacity for outbound client message queue operations (default: 0, unbounded). Set a positive value for a bounded in-memory queue. |
+| `Queues.AcknowledgeAfterWrite` | boolean | `true` | Send the acknowledgement of a QoS 1 or 2 message (PUBACK or PUBREC) after the message is written to the queue store for all persistent sessions that need it. With false, it is sent at once: this is faster, but messages can be lost when the broker fails or its message queue is full. |
 | `Queues.DatabaseBatchSize` | integer ≥ 1 | `4000` | Batch/bulk size for database queue write/delete operations (default: 4,000). Larger batches improve write throughput. |
 | `Queues.MessageCacheSize` | integer ≥ 1 | `4000` | Number of queued messages fetched and visibility-locked per persistent-session drain batch (default: 4,000). |
 

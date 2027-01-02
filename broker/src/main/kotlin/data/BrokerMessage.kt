@@ -3,6 +3,7 @@ package at.rocworks.data
 import at.rocworks.Utils
 import io.netty.handler.codec.mqtt.MqttQoS
 import io.vertx.core.Future
+import io.vertx.core.Promise
 import io.vertx.core.buffer.Buffer
 import io.vertx.core.json.Json
 import io.vertx.mqtt.MqttEndpoint
@@ -11,6 +12,7 @@ import io.vertx.mqtt.messages.MqttPublishMessage
 import java.io.Serializable
 import java.time.Instant
 import java.util.*
+import java.util.concurrent.atomic.AtomicInteger
 
 data class PeerForward(
     val sourceNode: String,
@@ -66,7 +68,9 @@ class BrokerMessage(
     // 1 = PUBLISH sent with packet id messageId, 2 = PUBREC received (PUBREL pending)
     val deliveryStage: Int = 0,
     // Only set if several links can deliver the message to another broker
-    @Transient var origin: MessageOrigin? = null
+    @Transient var origin: MessageOrigin? = null,
+    // Only while the message is routed, for a publisher that waits until it is stored
+    @Transient var receipt: WriteReceipt? = null
 ): Serializable {
     
     init {
@@ -268,11 +272,12 @@ class BrokerMessage(
         isWill: Boolean = this.isWill,
         username: String? = this.username,
         deliveryStage: Int = this.deliveryStage,
-        origin: MessageOrigin? = this.origin
+        origin: MessageOrigin? = this.origin,
+        receipt: WriteReceipt? = this.receipt
     ): BrokerMessage = BrokerMessage(
         messageUuid, messageId, topicName, payload, qosLevel, isRetain, isDup, isQueued, clientId, senderId, time,
         messageExpiryInterval, payloadFormatIndicator, contentType, responseTopic, correlationData, userProperties, originNodeId,
-        peer, peerSource, isWill, username, deliveryStage, origin
+        peer, peerSource, isWill, username, deliveryStage, origin, receipt
     )
 
     // The clone functions return this instance when nothing changes, BrokerMessage is immutable
@@ -466,4 +471,19 @@ class BrokerMessage(
             return endpoint.publish(topicName, getPayloadAsBuffer(), qos, dup, isRetain, messageId)
         }
     }
+}
+
+/** Tells the publisher of a message when it is stored for all persistent sessions that need it. */
+class WriteReceipt {
+    private val open = AtomicInteger(1) // The writes, and one until the message is routed
+    private val promise = Promise.promise<Void>()
+    val future: Future<Void> get() = promise.future()
+
+    fun addWrite() { open.incrementAndGet() }
+
+    /** A write has ended, or the routing. */
+    fun done() { if (open.decrementAndGet() == 0) promise.tryComplete() }
+
+    /** The message does not get into all queues. */
+    fun fail(cause: Throwable) { promise.tryFail(cause) }
 }

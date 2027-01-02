@@ -40,6 +40,10 @@ class QueueStorePostgres(
         private const val MIN_GROUP = 10
         private const val MAX_GROUP = 1000
         private const val WRITE_TOO_LARGE = "54000" // SQLSTATE program_limit_exceeded
+        // SQLSTATE classes of data that the database does not accept: data exception, integrity constraint violation
+        private val INVALID_DATA = setOf("22", "23")
+        // Shorter client ids always fit in the indexes
+        private const val LONG_CLIENT_ID = 2000
     }
 
 
@@ -120,6 +124,51 @@ class QueueStorePostgres(
     // -------------------------------------------------------------------------
 
     override fun enqueueMessages(messages: List<Pair<BrokerMessage, List<String>>>) {
+        try {
+            val connection = db.connection ?: throw SQLException("No connection")
+            val rows = messages.flatMap { (message, clientIds) -> clientIds.map { Pair(message, it) } }
+            try {
+                insertRows(connection, rows)
+            } catch (e: SQLException) {
+                if (!isInvalidData(e, rows)) throw e
+                // It would fail forever, and all later messages would wait
+                connection.rollback()
+                insertValidRows(connection, rows, HashSet())
+            }
+            connection.commit()
+        } catch (e: SQLException) {
+            try { db.connection?.rollback() } catch (_: SQLException) {}
+            logger.warning("Error enqueuing messages [${e.message}] [${Utils.getCurrentFunctionName()}]")
+            throw RuntimeException(e)
+        }
+    }
+
+    /** The program limit is also reported for temporary reasons, e.g. when the database needs a VACUUM. */
+    private fun isInvalidData(e: SQLException, rows: List<Pair<BrokerMessage, String>>) = e.sqlState?.take(2) in INVALID_DATA ||
+        e.sqlState == WRITE_TOO_LARGE && rows.any { it.second.length > LONG_CLIENT_ID }
+
+    /** Halves the rows until only those are left out that the database does not accept. */
+    private fun insertValidRows(connection: Connection, rows: List<Pair<BrokerMessage, String>>, invalidClientIds: MutableSet<String>) {
+        val remaining = if (invalidClientIds.isEmpty()) rows else rows.filter { it.second !in invalidClientIds }
+        if (remaining.isEmpty()) return
+        val savepoint = connection.setSavepoint()
+        try {
+            insertRows(connection, remaining)
+            connection.releaseSavepoint(savepoint)
+        } catch (e: SQLException) {
+            if (!isInvalidData(e, remaining)) throw e
+            connection.rollback(savepoint)
+            if (remaining.size > 1) {
+                remaining.chunked((remaining.size + 1) / 2).forEach { insertValidRows(connection, it, invalidClientIds) }
+                return
+            }
+            val (message, clientId) = remaining[0]
+            logger.severe("The database does not accept a message for [${message.topicName}], it will be LOST for client [${clientId.take(100)}]: ${e.message}")
+            if (e.sqlState == WRITE_TOO_LARGE) invalidClientIds.add(clientId)
+        }
+    }
+
+    private fun insertRows(connection: Connection, rows: List<Pair<BrokerMessage, String>>) {
         val sql = """
             INSERT INTO $tableName
                 (message_uuid, client_id, topic, payload, qos, retained, publisher_id,
@@ -127,48 +176,37 @@ class QueueStorePostgres(
                  content_type, payload_format_indicator, user_properties)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """.trimIndent()
-        try {
-            db.connection?.let { connection ->
-                connection.prepareStatement(sql).use { ps ->
-                    messages.forEach { (message, clientIds) ->
-                        clientIds.forEach { clientId ->
-                            ps.setString(1, message.messageUuid)
-                            ps.setString(2, clientId)
-                            ps.setString(3, message.topicName)
-                            ps.setBytes(4, message.payload)
-                            ps.setInt(5, message.qosLevel)
-                            ps.setBoolean(6, message.isRetain)
-                            ps.setString(7, message.clientId)
-                            ps.setLong(8, message.time.toEpochMilli())
-                            if (message.messageExpiryInterval != null) {
-                                ps.setLong(9, message.messageExpiryInterval)
-                            } else {
-                                ps.setNull(9, Types.BIGINT)
-                            }
-                            ps.setString(10, message.responseTopic)
-                            ps.setBytes(11, message.correlationData)
-                            ps.setString(12, message.contentType)
-                            if (message.payloadFormatIndicator != null) {
-                                ps.setInt(13, message.payloadFormatIndicator)
-                            } else {
-                                ps.setNull(13, Types.INTEGER)
-                            }
-                            if (message.userProperties != null) {
-                                ps.setString(14, BrokerMessage.userPropertiesToJson(message.userProperties))
-                            } else {
-                                ps.setNull(14, Types.VARCHAR)
-                            }
-                            ps.addBatch()
-                        }
-                    }
-                    ps.executeBatch()
+        connection.prepareStatement(sql).use { ps ->
+            rows.forEach { (message, clientId) ->
+                ps.setString(1, message.messageUuid)
+                ps.setString(2, clientId)
+                ps.setString(3, message.topicName)
+                ps.setBytes(4, message.payload)
+                ps.setInt(5, message.qosLevel)
+                ps.setBoolean(6, message.isRetain)
+                ps.setString(7, message.clientId)
+                ps.setLong(8, message.time.toEpochMilli())
+                if (message.messageExpiryInterval != null) {
+                    ps.setLong(9, message.messageExpiryInterval)
+                } else {
+                    ps.setNull(9, Types.BIGINT)
                 }
-                connection.commit()
+                ps.setString(10, message.responseTopic)
+                ps.setBytes(11, message.correlationData)
+                ps.setString(12, message.contentType)
+                if (message.payloadFormatIndicator != null) {
+                    ps.setInt(13, message.payloadFormatIndicator)
+                } else {
+                    ps.setNull(13, Types.INTEGER)
+                }
+                if (message.userProperties != null) {
+                    ps.setString(14, BrokerMessage.userPropertiesToJson(message.userProperties))
+                } else {
+                    ps.setNull(14, Types.VARCHAR)
+                }
+                ps.addBatch()
             }
-        } catch (e: SQLException) {
-            try { db.connection?.rollback() } catch (_: SQLException) {}
-            logger.warning("Error enqueuing messages [${e.message}] [${Utils.getCurrentFunctionName()}]")
-            throw RuntimeException(e)
+            ps.executeBatch()
         }
     }
 
@@ -300,6 +338,7 @@ class QueueStorePostgres(
         while (true) {
             try {
                 val count = connection.prepareStatement(sql).use { ps ->
+                    planForEachExecution(ps)
                     ps.setString(1, clientId)
                     ps.setInt(2, limit)
                     ps.executeUpdate()
@@ -474,9 +513,9 @@ class QueueStorePostgres(
     }
 
     /**
-     * For statements with a list of messages. The plan that PostgreSQL keeps for a prepared statement can be
-     * from when the queue was short, then it compares every message of the client with the whole list. That
-     * takes seconds in a long queue.
+     * The plan that PostgreSQL keeps for a prepared statement can be from when the queue was short. In a long
+     * queue it then compares every message of the client with a whole list, or reads the whole table. That
+     * takes seconds, and all other writes wait.
      */
     private fun planForEachExecution(statement: PreparedStatement) {
         statement.unwrap(PGStatement::class.java).prepareThreshold = 0

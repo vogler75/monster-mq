@@ -3,8 +3,6 @@ package at.rocworks.handlers
 import at.rocworks.Utils
 import io.vertx.core.Context
 import io.vertx.core.Future
-import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.BlockingQueue
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -15,9 +13,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * @param capacity 0 for an unbounded queue
  */
-internal class WriteQueue<T>(private val name: String, capacity: Int, private val itemSize: (T) -> Long = { 0 }) {
+internal class WriteQueue<T>(private val name: String, private val capacity: Int, private val itemSize: (T) -> Long = { 0 }) {
     private val logger = Utils.getLogger(this::class.java)
-    private val queue: BlockingQueue<T> = if (capacity == 0) LinkedBlockingQueue() else ArrayBlockingQueue(capacity)
+    private val queue = LinkedBlockingQueue<T>()
     private val isIdle = AtomicBoolean(false) // not before start
 
     private lateinit var context: Context
@@ -26,13 +24,15 @@ internal class WriteQueue<T>(private val name: String, capacity: Int, private va
     private var lastCheckTime = System.currentTimeMillis()
 
     val size: Int get() = queue.size
-    val capacityLabel: String get() {
-        val remainingCapacity = queue.remainingCapacity()
-        return if (remainingCapacity == Int.MAX_VALUE) "unbounded" else (queue.size + remainingCapacity).toString()
-    }
+    val isFull: Boolean get() = capacity != 0 && queue.size >= capacity
+    val capacityLabel: String get() = if (capacity == 0) "unbounded" else capacity.toString()
 
-    /** @throws IllegalStateException if the queue is full */
-    fun add(item: T) {
+    /**
+     * @param isForced also if the queue is full, for an entry whose sender stops until there is space again
+     * @throws IllegalStateException if the queue is full
+     */
+    fun add(item: T, isForced: Boolean = false) {
+        if (isFull && !isForced) throw IllegalStateException("Queue full")
         queue.add(item)
         if (isIdle.get()) startIfIdle()
     }

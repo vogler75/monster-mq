@@ -111,7 +111,7 @@ class QueueStoreSQLite(
             }
         }
 
-        sqlClient.executeBatch(sql, batch)
+        sqlClient.executeBatchAndWait(sql, batch)
         logger.fine { "Enqueued ${messages.size} messages for ${messages.sumOf { it.second.size }} clients" }
     }
 

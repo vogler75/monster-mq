@@ -7,6 +7,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.logging.Logger
 
@@ -24,7 +25,8 @@ import java.util.logging.Logger
 class PublishWorker(
     val id: Int,
     private val vertx: Vertx,
-    private val sessionHandler: SessionHandler
+    private val sessionHandler: SessionHandler,
+    private val onBatchDone: () -> Unit = {}
 ) {
     private val logger: Logger = Utils.getLogger(this::class.java)
     // Not bounded, so batches are never dropped. Above QUEUE_HIGH_WATERMARK the pool reports
@@ -76,7 +78,11 @@ class PublishWorker(
                 try {
                     // Wait for batch with 100ms timeout
                     val batch = batchQueue.poll(100, TimeUnit.MILLISECONDS) ?: continue
-                    processSingleBatch(batch)
+                    try {
+                        processSingleBatch(batch)
+                    } finally {
+                        onBatchDone()
+                    }
                 } catch (e: InterruptedException) {
                     logger.warning("PublishWorker[$id] interrupted, stopping")
                     Thread.currentThread().interrupt()
@@ -104,7 +110,12 @@ class PublishWorker(
 
             // Step 2: For each topic, process all messages together
             messagesByTopic.forEach { (topicName, messages) ->
-                sessionHandler.processTopic(topicName, messages)
+                try {
+                    sessionHandler.processTopic(topicName, messages)
+                } catch (e: Exception) {
+                    // The other topics of the batch must not get lost
+                    logger.severe("Worker[$id] error processing topic [$topicName]: ${e.message}")
+                }
             }
 
             val duration = System.currentTimeMillis() - startTime
@@ -178,7 +189,14 @@ class PublishWorkerPool(
     val numWorkers: Int = 4
 ) {
     private val logger: Logger = Utils.getLogger(this::class.java)
-    val workers = List(numWorkers) { id -> PublishWorker(id, vertx, sessionHandler) }
+    val workers = List(numWorkers) { id -> PublishWorker(id, vertx, sessionHandler, ::batchDone) }
+
+    private val openBatches = AtomicInteger()
+    val isIdle: Boolean get() = openBatches.get() == 0
+
+    private fun batchDone() {
+        if (openBatches.decrementAndGet() == 0) sessionHandler.flushForWaitingPublisher()
+    }
 
     // Dedicated executor service for workers (not Vert.x managed)
     // Uses daemon threads so application can shutdown without waiting for workers
@@ -233,6 +251,7 @@ class PublishWorkerPool(
     // Returns false when the worker queue is above its high watermark; the batch is queued anyway
     // and backpressure is signalled, so the publishers are slowed down instead of losing messages.
     private fun enqueue(workerIndex: Int, batch: PublishBatch): Boolean {
+        openBatches.incrementAndGet()
         val belowWatermark = workers[workerIndex].enqueueBatch(batch)
         if (!belowWatermark) Backpressure.signal()
         return belowWatermark

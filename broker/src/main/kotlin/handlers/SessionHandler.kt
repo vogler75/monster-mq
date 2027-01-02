@@ -85,6 +85,8 @@ open class SessionHandler(
     // Messages to write to the queue store. seq orders them against session deletion (delClient),
     // see sessionDeletedSeq.
     private data class QueuedMessage(val message: BrokerMessage, val clientIds: List<String>, val seq: Long) {
+        val receipt = message.receipt // The message loses it after the routing
+
         // The queue has a row with the payload for each client
         fun size() = clientIds.size * rowSize(message)
     }
@@ -166,10 +168,12 @@ open class SessionHandler(
     private val publishBulkTimeoutMs = Monster.getPublishBulkTimeoutMs()
     private val publishBulkSize = Monster.getPublishBulkSize()
     private val publishWorkerThreads = Monster.getPublishWorkerThreads()
+    private val acknowledgeAfterWrite = Monster.isAcknowledgeAfterWrite()
 
     private val publishBulkBuffer = PublishBulkBuffer(ArrayBlockingQueue(publishBulkSize * 2))
     private var publishBatchFlushTimerId: Long = -1
     private var publishWorkerPool: PublishWorkerPool? = null
+    @Volatile private var isPublisherWaiting = false // for a message in the buffer
     private var publishWorkerLogTimerId: Long = -1
 
     // Message listeners for external subscribers (e.g., GraphQL subscriptions)
@@ -185,9 +189,18 @@ open class SessionHandler(
     // Active client instances for duplicate client ID coordination
     private val activeClientInstances = ConcurrentHashMap<String, String>()
 
-    // Incoming QoS 2 message tracking across reconnects
-    private val incomingQos2InFlight = ConcurrentHashMap<String, ConcurrentHashMap<Int, BrokerMessage>>()
+    // Packet ids of incoming QoS 2 messages until their PUBREL, also across reconnects, and when each is stored
+    private val incomingQos2InFlight = ConcurrentHashMap<String, ConcurrentHashMap<Int, Future<Void>>>()
     private val incomingQos2Completed = ConcurrentHashMap<String, ConcurrentHashMap.KeySetView<Int, Boolean>>()
+    // Clients that came from another node, until it has sent their packet ids
+    private val packetIdRequests = ConcurrentHashMap<String, Future<Void>>()
+
+    private class WaitingMessage(val message: BrokerMessage, val stored: Future<Void>) {
+        fun isSame(other: BrokerMessage) = message.qosLevel == other.qosLevel && message.topicName == other.topicName &&
+            message.payload.contentEquals(other.payload)
+    }
+    // Messages without an acknowledgement because they are not stored yet, by client id and packet id
+    private val waitingMessages = ConcurrentHashMap<Pair<String, Int>, WaitingMessage>()
 
     private fun commandAddress() = EventBusAddresses.Node.commands(deploymentID())
     private fun metricsAddress() = EventBusAddresses.Node.metrics(Monster.getClusterNodeId(vertx))
@@ -200,10 +213,12 @@ open class SessionHandler(
         const val COMMAND_UNSUBSCRIBE = "U"
         private const val SUBSCRIPTION_ORIGIN_NODE_HEADER = "OriginNodeId"
         private const val SESSIONS_QUEUED_HEADER = "SessionsQueued"
+        private const val QOS2_PACKET_IDS_HEADER = "Qos2PacketIds"
         private const val RELEASE_CLIENT_TIMEOUT_MS = 2000L
         private const val ROUTE_CLEAN_UP_DELAY_MS = 1000L
         private const val DATABASE_RETRY_MS = 5000L // when the database is not available
         private const val LOST_SESSIONS_BATCH = 1000 // sessions of a failed node ended in one step
+        private val WRITTEN: Future<Void> = Future.succeededFuture()
         // For addresses of this node: such a request can get lost in the cluster while a failed node is removed
         private val LOCAL_ONLY = DeliveryOptions().setLocalOnly(true)
 
@@ -246,6 +261,8 @@ open class SessionHandler(
             // Not at once, the new node of the client may not be known here yet
             vertx.setTimer(ROUTE_CLEAN_UP_DELAY_MS) {
                 subscriptionManager.getSubscriptions(message.body()).forEach { removeOwnRouteIfUnused(it) }
+                // The client can use its packet ids for other messages meanwhile
+                if (clientNodeMapping.get(message.body()) != Monster.getClusterNodeId(vertx)) clearIncomingQos2State(message.body())
             }
         }
 
@@ -536,7 +553,10 @@ open class SessionHandler(
                     else item.clientIds.filterNot { isDeleted(it, item) }
                 if (clientIds.isEmpty()) null else Pair(item.message, clientIds)
             }
-            if (block.isEmpty()) return@start Future.succeededFuture<Void>()
+            if (block.isEmpty()) {
+                queued.forEach { it.receipt?.done() }
+                return@start Future.succeededFuture<Void>()
+            }
             val future = queueStore.enqueueMessages(block)
             if (isQueueShared) future.onSuccess {
                 // Another node may have deleted a session during the write
@@ -545,6 +565,7 @@ open class SessionHandler(
                 }
                 if (late.isNotEmpty()) queueStore.removeMessages(late)
             }
+            future.onSuccess { queued.forEach { it.receipt?.done() } }
             future.onComplete {
                 // After DB write completes, send triggers to all affected clients
                 val clientIds = block.flatMap { it.second }.toSet()
@@ -562,7 +583,17 @@ open class SessionHandler(
         }
 
         vertx.eventBus().consumer<String>(EventBusAddresses.Node.releaseClient(Monster.getClusterNodeId(vertx))) { message ->
-            releaseClient(message.body()).onComplete { message.reply(it.succeeded()) }
+            val clientId = message.body()
+            val released = releaseClient(clientId)
+            // The client can move on before the packet ids of its previous node have arrived here
+            (packetIdRequests[clientId] ?: WRITTEN).onComplete {
+                // Not removed, a newer connection to this node can need them. clientMoved does it later
+                val stored = incomingQos2InFlight[clientId]?.toMap() ?: emptyMap()
+                Future.join(listOf(released) + stored.values).onComplete {
+                    val packetIds = stored.filterValues { it.succeeded() }.keys.joinToString(",")
+                    message.reply(released.succeeded(), DeliveryOptions().addHeader(QOS2_PACKET_IDS_HEADER, packetIds))
+                }
+            }
         }
 
         // Subscribe to node-specific message address for targeted messages
@@ -897,22 +928,49 @@ open class SessionHandler(
         activeClientInstances.remove(clientId, instanceId)
     }
 
-    fun addIncomingQos2Message(clientId: String, messageId: Int, message: BrokerMessage) {
-        incomingQos2InFlight.computeIfAbsent(clientId) { ConcurrentHashMap() }[messageId] = message
+    /**
+     * Publishes a QoS 1 or 2 message of a client. While it waits for the store, e.g. during a database outage, a client can
+     * connect again and repeat it many times. It is not published again then.
+     *
+     * @return see [publishAndStore]
+     */
+    fun publishIncomingMessage(clientId: String, message: BrokerMessage): Future<Void> {
+        if (message.isDup) waitingMessages[Pair(clientId, message.messageId)]?.takeIf { it.isSame(message) }?.let { return it.stored }
+        val stored = publishAndStore(message)
+        if (!stored.isComplete) {
+            val key = Pair(clientId, message.messageId)
+            val waiting = WaitingMessage(message, stored)
+            waitingMessages[key] = waiting
+            stored.onComplete { waitingMessages.remove(key, waiting) }
+        }
+        return stored
     }
 
-    fun getIncomingQos2Message(clientId: String, messageId: Int): BrokerMessage? {
-        return incomingQos2InFlight[clientId]?.get(messageId)
+    /**
+     * Publishes a QoS 2 message when its PUBLISH arrives, and only once until its PUBREL (method B in MQTT 3.1.1, figure 4.3).
+     * After the PUBREC, the client can therefore go on with any node.
+     *
+     * @return completes when the PUBREC can be sent, see [publishAndStore]
+     */
+    fun publishIncomingQos2Message(clientId: String, message: BrokerMessage): Future<Void> {
+        val messageIds = incomingQos2InFlight.computeIfAbsent(clientId) { ConcurrentHashMap() }
+        // Without DUP it is a new message of a client that has lost its state [MQTT-3.3.1-1]
+        if (message.isDup) messageIds[message.messageId]?.let { return it }
+        val stored = publishIncomingMessage(clientId, message)
+        messageIds[message.messageId] = stored
+        stored.onFailure { messageIds.remove(message.messageId, stored) }
+        return stored
     }
 
-    fun completeIncomingQos2Message(clientId: String, messageId: Int): BrokerMessage? {
-        val msg = incomingQos2InFlight[clientId]?.remove(messageId)
+    /** The PUBREL has arrived. Returns false if the message is not known. */
+    fun completeIncomingQos2Message(clientId: String, messageId: Int): Boolean {
+        incomingQos2InFlight[clientId]?.remove(messageId) ?: return false
         val completed = incomingQos2Completed.computeIfAbsent(clientId) { ConcurrentHashMap.newKeySet() }
         completed.add(messageId)
         if (completed.size > 1000) {
             completed.clear()
         }
-        return msg
+        return true
     }
 
     fun isIncomingQos2Completed(clientId: String, messageId: Int): Boolean {
@@ -1249,11 +1307,23 @@ open class SessionHandler(
         } else {
             Future.succeededFuture<Void>()
         }
-        val f0 = if (isQueueShared && !cleanSession && previousNodeId != null && previousNodeId != nodeId) {
+        val hasMoved = previousNodeId != null && previousNodeId != nodeId
+        // From an earlier connection to this node, the client can use these packet ids for other messages meanwhile.
+        // The previous node is null if it has failed or the session was deleted there
+        if (previousNodeId != nodeId) incomingQos2InFlight.remove(clientId)
+        val f0 = if (isQueueShared && !cleanSession && previousNodeId != null && hasMoved) {
             // The other node may be down, or have an older version that does not know this request
             val address = EventBusAddresses.Node.releaseClient(previousNodeId)
-            vertx.eventBus().request<Boolean>(address, clientId, DeliveryOptions().setSendTimeout(RELEASE_CLIENT_TIMEOUT_MS))
+            val released = vertx.eventBus().request<Boolean>(address, clientId, DeliveryOptions().setSendTimeout(RELEASE_CLIENT_TIMEOUT_MS))
+                .onSuccess { reply ->
+                    // Messages it has passed on already, the client can send them again
+                    val packetIds = reply.headers().get(QOS2_PACKET_IDS_HEADER)?.split(',')?.mapNotNull { it.toIntOrNull() }
+                    if (!packetIds.isNullOrEmpty()) incomingQos2InFlight.computeIfAbsent(clientId) { ConcurrentHashMap() }
+                        .putAll(packetIds.associateWith { WRITTEN })
+                }
                 .mapEmpty<Void>().recover { Future.succeededFuture() }
+            packetIdRequests[clientId] = released
+            released.onComplete { packetIdRequests.remove(clientId, released) }
         } else {
             Future.succeededFuture<Void>()
         }
@@ -1447,13 +1517,17 @@ open class SessionHandler(
             try {
                 val rows = (WriteQueue.MAX_BATCH_BYTES / rowSize(message)).toInt().coerceAtLeast(1)
                 targets.chunked(rows).forEach {
-                    msgAddQueue.add(QueuedMessage(message, it, queueSeq.incrementAndGet()))
+                    message.receipt?.addWrite()
+                    // A publisher that waits for the write stops when the queue is full, so its message is not rejected
+                    msgAddQueue.add(QueuedMessage(message, it, queueSeq.incrementAndGet()), isForced = message.receipt != null)
                 }
             } catch (e: IllegalStateException) {
                 logger.severe("CRITICAL: Message queue overflow! Queue is full (${msgAddQueue.size}/${msgAddQueue.capacityLabel}). Message [${message.topicName}] to ${targets.size} clients will be LOST. Increase 'Queues.MessageQueueSize' in config.yaml or set it to 0 for an unbounded queue")
             }
         }
     }
+
+    val isMessageQueueFull: Boolean get() = msgAddQueue.isFull
 
     fun dequeueMessages(clientId: String, callback: (BrokerMessage)->Boolean) = queueStore.dequeueMessages(clientId, callback)
 
@@ -1979,8 +2053,27 @@ open class SessionHandler(
     //----------------------------------------------------------------------------------------------------
 
     /** Publishes a new message on this broker and on the links to other brokers, or only on this broker if it comes from PeerLink. */
-    fun publishMessage(original: BrokerMessage) {
-        val resolved = VirtualTopicTreeManager.canonical(original) ?: return
+    fun publishMessage(original: BrokerMessage) = publishMessage(original, null)
+
+    /**
+     * As [publishMessage], for a publisher that waits for the result and stops while [isMessageQueueFull].
+     *
+     * @return completes when the message is in the queue store for all persistent sessions that need it. If the
+     *   store is not shared by the cluster, these are only the sessions of this node. Fails if the message does not
+     *   get into all queues. It can complete on any thread.
+     */
+    fun publishAndStore(original: BrokerMessage): Future<Void> {
+        val receipt = if (acknowledgeAfterWrite && original.qosLevel > 0) WriteReceipt() else null
+        publishMessage(original, receipt)
+        return receipt?.future ?: WRITTEN
+    }
+
+    private fun publishMessage(original: BrokerMessage, receipt: WriteReceipt?) {
+        var resolved = VirtualTopicTreeManager.canonical(original) ?: return receipt?.done() ?: Unit
+        if (receipt != null) {
+            // A message object can be published several times
+            if (resolved.receipt == null) resolved.receipt = receipt else resolved = resolved.copy(receipt = receipt)
+        }
         if (isFromPeerLink(resolved)) {
             messageBusIn.incrementAndGet()
             applyMessage(resolved)
@@ -1990,6 +2083,21 @@ open class SessionHandler(
             publishToExternalBus(resolved)
         } else {
             applyMessage(publishToLinks(resolved))
+        }
+    }
+
+    /** All writes for the messages are added to their receipts within [action]. */
+    private inline fun route(messages: List<BrokerMessage>, action: () -> Unit) {
+        try {
+            action()
+        } catch (e: Exception) {
+            messages.forEach { it.receipt?.fail(e) }
+            throw e
+        } finally {
+            messages.forEach { message ->
+                message.receipt?.done()
+                message.receipt = null
+            }
         }
     }
 
@@ -2083,6 +2191,9 @@ open class SessionHandler(
                     } finally {
                         publishBulkBuffer.lock.unlock()
                     }
+                } else if (message.receipt != null) {
+                    isPublisherWaiting = true
+                    flushForWaitingPublisher()
                 }
             } catch (e: IllegalStateException) {
                 logger.warning("Publish bulk buffer overflow, processing message immediately")
@@ -2101,11 +2212,11 @@ open class SessionHandler(
      * Process a single message immediately (original publishMessage logic).
      * Used when bulk processing is disabled or as fallback.
      */
-    private fun processMessageImmediately(message: BrokerMessage) {
+    private fun processMessageImmediately(message: BrokerMessage) = route(listOf(message)) {
         // Single node: every subscription is local, skip the scan over all topic filters
         if (!Monster.isClustered()) {
             processMessageForLocalClients(message)
-            return
+            return@route
         }
 
         // Determine which nodes need this message based on topic subscriptions
@@ -2171,6 +2282,14 @@ open class SessionHandler(
     }
 
     /**
+     * A publisher that waits for the acknowledgement must not wait for the timer too. Messages that arrive while
+     * the workers are busy are the next batch, the workers call this when they have finished.
+     */
+    internal fun flushForWaitingPublisher() {
+        if (isPublisherWaiting && publishWorkerPool?.isIdle == true) flushPublishBatch()
+    }
+
+    /**
      * Flush the publish bulk batch to worker processing.
      * Sends batch to worker pool for parallel processing.
      *
@@ -2186,6 +2305,7 @@ open class SessionHandler(
             // Re-check after acquiring lock to ensure we still have messages
             if (publishBulkBuffer.messages.isEmpty()) return
 
+            isPublisherWaiting = false
             val drained = ArrayList<BrokerMessage>()
             publishBulkBuffer.messages.drainTo(drained)
             if (drained.isNotEmpty()) {
@@ -2234,7 +2354,7 @@ open class SessionHandler(
      * Performs subscription lookup once per topic instead of per message.
      * Made internal so PublishWorker can call it.
      */
-    internal fun processTopic(topicName: String, messages: List<BrokerMessage>) {
+    internal fun processTopic(topicName: String, messages: List<BrokerMessage>) = route(messages) {
         val resolver = VirtualTopicTreeManager.resolver()
         if (resolver.isEmpty) {
             processTopicLocal(topicName, messages)
@@ -2360,6 +2480,7 @@ open class SessionHandler(
                         }
                     } catch (e: Exception) {
                         logger.warning("Error forwarding message to persistent client $clientId: ${e.message}")
+                        msg.receipt?.fail(e)
                     }
                 }
             }

@@ -11,10 +11,13 @@ import at.rocworks.stores.WILL_DELAY
 import io.netty.handler.codec.mqtt.MqttConnectReturnCode
 import io.netty.handler.codec.mqtt.MqttProperties
 import io.netty.handler.codec.mqtt.MqttQoS
+import io.netty.handler.timeout.IdleStateHandler
 import io.vertx.core.AbstractVerticle
 import io.vertx.core.Future
 import io.vertx.core.Promise
 import io.vertx.core.Vertx
+import io.vertx.core.internal.ContextInternal
+import io.vertx.core.internal.net.StreamChannelInternal
 import io.vertx.core.eventbus.DeliveryOptions
 import io.vertx.core.eventbus.ReplyFailure
 import io.vertx.core.eventbus.ReplyException
@@ -35,6 +38,7 @@ import io.vertx.mqtt.messages.codes.MqttUnsubAckReasonCode
 import io.vertx.mqtt.messages.MqttDisconnectMessage
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MqttClient(
     private val endpoint: MqttEndpoint,
@@ -120,6 +124,20 @@ class MqttClient(
 
     // Reading from the socket is paused because of broker backpressure (connection context only)
     private var readPaused = false
+
+    // The context of the connection, this object is created there. Not the one of the verticle
+    private val connectionContext = Vertx.currentContext() as ContextInternal?
+
+    /** An incoming QoS 1/2 message without PUBACK or PUBREC. */
+    private class Unacknowledged(
+        val message: BrokerMessage, val stored: Future<Void>, val ackCode: MqttPubAckReasonCode, val recCode: MqttPubRecReasonCode
+    )
+    // In the order of the PUBLISH packets (connection context only)
+    private val unacknowledged = ArrayDeque<Unacknowledged>()
+    private var unacknowledgedBytes = 0L
+    private val acknowledgeScheduled = AtomicBoolean(false)
+    // Reading from the socket is paused because too many messages are not stored yet (changed in the connection context only)
+    @Volatile private var waitingForStore = false
     
     // Authenticated user (null if not authenticated or auth disabled)
     private var authenticatedUser: at.rocworks.data.User? = null
@@ -185,6 +203,9 @@ class MqttClient(
         private val logger = Utils.getLogger(this::class.java)
 
         private const val RETRY_INTERVAL_MS = Const.QOS2_RETRY_INTERVAL * 1000
+        // Limits for the messages of a client that are not stored yet, see updateReading
+        private const val MAX_UNACKNOWLEDGED = 1000
+        private const val MAX_UNACKNOWLEDGED_BYTES = 8L shl 20
         private const val NEW_NODE_KEY = "NewNodeId" // disconnect command: node of the new connection with the same client id
         // For the previous connection on another node. A node that hangs would end the new session when it goes on, so not too short.
         private const val DISCONNECT_TIMEOUT_MS = 30_000L
@@ -321,7 +342,7 @@ class MqttClient(
     }
 
     override fun start() {
-        vertx.setPeriodic(1000) { receivingInFlightMessagesPeriodicCheck() }
+        vertx.setPeriodic(1000) { receivingInFlightMessagesPeriodicCheck(); keepAliveWhileNotReading() }
         vertx.setPeriodic(1000) { sendingInFlightMessagesPeriodicCheck() }
         vertx.setPeriodic(1000) { checkRateLimits() }
     }
@@ -927,12 +948,13 @@ class MqttClient(
             information.put("sessionExpiryInterval", if (isMqtt5) sessionExpiryInterval else endpoint.keepAliveTimeSeconds().toLong())
             val lastWill = allowedLastWill()
             if (lastWill != null && willDelay() > 0) information.put(WILL_DELAY, willDelay())
-            sessionHandler.setClient(clientId, cleanSession, information, lastWill).onComplete {
+            sessionHandler.setClient(clientId, cleanSession, information, lastWill).onComplete { onConnection {
                 if (endpoint.isConnected) {
                     // Now safe to mark as ready for new messages
                     ready = true
                     sessionHandler.onlineClient(clientId)
                     drainPendingEvents()
+                    updateReading()
 
                     // For persistent sessions, reset any stale in-flight messages and send trigger
                     // This handles the case where previous connection died with messages in-flight
@@ -943,7 +965,7 @@ class MqttClient(
                         }
                     }
                 }
-            }
+            } }
         }
 
         // Accept connection
@@ -1439,6 +1461,7 @@ class MqttClient(
         if (!ready) {
             logger.fine { "Client [$clientId] Connection not ready, queuing PUBLISH for message id [${msg.messageId}]" }
             pendingEvents.add { processPublishMessage(msg) }
+            updateReading()
             return
         }
 
@@ -1524,7 +1547,7 @@ class MqttClient(
                     logger.warning("Client [$clientId] Publish REJECTED by namespace '${nsEntry.namespaceName}' (schema '${nsEntry.schemaPolicyName}') for [$canonicalTopic]: ${result.errorDetail}")
                     // For MQTT v5, send PUBACK with error reason code
                     if (endpoint.protocolVersion() == 5 && msg.qosLevel == 1) {
-                        endpoint.publishAcknowledge(msg.messageId, MqttPubAckReasonCode.PAYLOAD_FORMAT_INVALID, MqttProperties.NO_PROPERTIES)
+                        rejectPublish(msg, MqttPubAckReasonCode.PAYLOAD_FORMAT_INVALID, MqttPubRecReasonCode.PAYLOAD_FORMAT_INVALID)
                     }
                     return
                 }
@@ -1539,25 +1562,11 @@ class MqttClient(
                 sessionHandler.publishMessage(msg)
             }
             1 -> { // Level 1
-                logger.finest { "Client [$clientId] Publish: sending acknowledge for id [${msg.messageId}] [${Utils.getCurrentFunctionName()}]" }
-                sessionHandler.publishMessage(msg)
-                
-                // Send PUBACK with MQTT v5 reason code if protocol version is 5. Not when the connection is
-                // already gone (queued PUBLISH drained while closing): the message is still published.
-                if (!endpoint.isConnected) {
-                    logger.fine { "Client [$clientId] Connection closed, no PUBACK for id [${msg.messageId}]" }
-                } else if (endpoint.protocolVersion() == 5) {
-                    endpoint.publishAcknowledge(msg.messageId, MqttPubAckReasonCode.SUCCESS, MqttProperties.NO_PROPERTIES)
-                } else {
-                    endpoint.publishAcknowledge(msg.messageId)
-                }
+                acknowledgePublish(msg, sessionHandler.publishIncomingMessage(clientId, msg))
             }
             2 -> { // Level 2
-                logger.finest { "Client [$clientId] Publish: sending received for id [${msg.messageId}] [${Utils.getCurrentFunctionName()}]" }
-                if (endpoint.isConnected) endpoint.publishReceived(msg.messageId)
-                inFlightMessagesRcv[msg.messageId] = InFlightMessage(msg)
-                sessionHandler.addIncomingQos2Message(clientId, msg.messageId, msg)
-                updateSessionHandlerInFlight()
+                // Not while closing: another node can have asked for the packet ids already, and the client sends the message again
+                if (closeFuture == null) acknowledgePublish(msg, sessionHandler.publishIncomingQos2Message(clientId, msg))
             }
             else -> {
                 logger.warning { "Client [$clientId] Publish: unknown QoS level [${msg.qosLevel}] [${Utils.getCurrentFunctionName()}]" }
@@ -1570,12 +1579,101 @@ class MqttClient(
      * plain acknowledgement (the protocol has no negative PUBACK) and the message is discarded.
      */
     private fun rejectPublish(msg: BrokerMessage, ackCode: MqttPubAckReasonCode, recCode: MqttPubRecReasonCode) {
-        val v5 = endpoint.protocolVersion() == 5
-        when (msg.qosLevel) {
-            1 -> if (v5) endpoint.publishAcknowledge(msg.messageId, ackCode, MqttProperties.NO_PROPERTIES)
-                 else endpoint.publishAcknowledge(msg.messageId)
-            2 -> if (v5) endpoint.publishReceived(msg.messageId, recCode, MqttProperties.NO_PROPERTIES)
-                 else endpoint.publishReceived(msg.messageId)
+        if (msg.qosLevel > 0) acknowledgePublish(msg, Future.succeededFuture(), ackCode, recCode)
+    }
+
+    private fun onConnection(action: () -> Unit) {
+        if (connectionContext == null || connectionContext.inThread()) action() else connectionContext.runOnContext { action() }
+    }
+
+    /**
+     * Sends the PUBACK or PUBREC when the message is stored, and after those of all earlier messages
+     * ([MQTT-4.6.0-2], [MQTT-4.6.0-3]). Not when the connection is closed, the message is still delivered then.
+     */
+    private fun acknowledgePublish(
+        msg: BrokerMessage, stored: Future<Void>,
+        ackCode: MqttPubAckReasonCode = MqttPubAckReasonCode.SUCCESS, recCode: MqttPubRecReasonCode = MqttPubRecReasonCode.SUCCESS
+    ) {
+        if (closeFuture != null || !endpoint.isConnected) {
+            logger.fine { "Client [$clientId] Connection closed, no acknowledgement for id [${msg.messageId}]" }
+            return
+        }
+        val entry = Unacknowledged(msg, stored, ackCode, recCode)
+        if (unacknowledged.isEmpty() && stored.isComplete) {
+            sendAcknowledgement(entry)
+            return
+        }
+        unacknowledged.add(entry)
+        unacknowledgedBytes += msg.payload.size
+        updateReading()
+        // Many messages are stored at the same time, one task acknowledges all of them
+        stored.onComplete {
+            if (acknowledgeScheduled.compareAndSet(false, true)) connectionContext?.runOnContext { sendAcknowledgements() }
+        }
+    }
+
+    private fun sendAcknowledgements() {
+        acknowledgeScheduled.set(false)
+        while (unacknowledged.firstOrNull()?.stored?.isComplete == true && closeFuture == null && endpoint.isConnected) {
+            val entry = unacknowledged.removeFirst()
+            unacknowledgedBytes -= entry.message.payload.size
+            sendAcknowledgement(entry)
+        }
+        updateReading()
+    }
+
+    private fun sendAcknowledgement(entry: Unacknowledged) {
+        val id = entry.message.messageId
+        val isFailed = entry.stored.failed()
+        if (isFailed && !isMqtt5) {
+            // MQTT 3.1.1 has no negative acknowledgement. Without one, a client sends the message again only after a reconnect
+            logger.warning("Client [$clientId] Message [$id] for [${entry.message.topicName}] could not be queued - closing connection")
+            closeConnection()
+            return
+        }
+        logger.finest { "Client [$clientId] Publish: sending acknowledge for id [$id] [${Utils.getCurrentFunctionName()}]" }
+        if (entry.message.qosLevel == 1) {
+            val code = if (isFailed) MqttPubAckReasonCode.UNSPECIFIED_ERROR else entry.ackCode
+            if (isMqtt5) endpoint.publishAcknowledge(id, code, MqttProperties.NO_PROPERTIES) else endpoint.publishAcknowledge(id)
+        } else {
+            val code = if (isFailed) MqttPubRecReasonCode.UNSPECIFIED_ERROR else entry.recCode
+            if (isMqtt5) endpoint.publishReceived(id, code, MqttProperties.NO_PROPERTIES) else endpoint.publishReceived(id)
+            if (code == MqttPubRecReasonCode.SUCCESS) { // An error ends the flow, there is no PUBREL then
+                inFlightMessagesRcv[id] = InFlightMessage(entry.message)
+                updateSessionHandlerInFlight()
+            }
+        }
+    }
+
+    /**
+     * Stops reading from this client while too many of its messages wait, e.g. during a database outage, or while the queue is full. MQTT 5
+     * clients keep to the Receive Maximum, but MQTT 3.1.1 clients can have any number of messages in flight.
+     */
+    private fun updateReading() {
+        val s = socket ?: return
+        val count = unacknowledged.size + pendingEvents.size
+        val maxCount = maxOf(MAX_UNACKNOWLEDGED, Monster.getServerReceiveMaximum())
+        // There is space again after a write, and when it was for this client, its acknowledgements call this
+        val isQueueFull = unacknowledged.isNotEmpty() && sessionHandler.isMessageQueueFull
+        if (!waitingForStore && (count >= maxCount || unacknowledgedBytes >= MAX_UNACKNOWLEDGED_BYTES || isQueueFull)) {
+            logger.fine { "Client [$clientId] [$count] messages are not stored yet, reading is paused" }
+            waitingForStore = true
+            s.pause()
+        } else if (waitingForStore && !isQueueFull && count <= maxCount / 2 && unacknowledgedBytes <= MAX_UNACKNOWLEDGED_BYTES / 2) {
+            waitingForStore = false
+            if (!readPaused) s.resume()
+        }
+    }
+
+    /** The keep-alive check of Vert.x must not count the time in which the broker does not read. */
+    private fun keepAliveWhileNotReading() {
+        if (waitingForStore) connectionContext?.runOnContext {
+            try {
+                val pipeline = (socket as? StreamChannelInternal)?.channelHandlerContext()?.pipeline()
+                (pipeline?.get("idle") as? IdleStateHandler)?.resetReadTimeout()
+            } catch (e: Exception) {
+                logger.fine { "Client [$clientId] Could not reset the keep-alive check: ${e.message}" }
+            }
         }
     }
 
@@ -1585,15 +1683,15 @@ class MqttClient(
             pendingEvents.add { publishReleaseHandler(id) }
             return
         }
-        val inFlightMessage = inFlightMessagesRcv.remove(id)
-        val msg = inFlightMessage?.message ?: sessionHandler.getIncomingQos2Message(clientId, id)
-        if (msg != null) {
+        inFlightMessagesRcv.remove(id)
+        updateSessionHandlerInFlight()
+        val isCompleted = sessionHandler.isIncomingQos2Completed(clientId, id)
+        val isKnown = sessionHandler.completeIncomingQos2Message(clientId, id)
+        if (!endpoint.isConnected) return
+        if (isKnown) {
             logger.finest { "Client [$clientId] Publish: got publish release id [$id], now sending complete to client [${Utils.getCurrentFunctionName()}]"}
-            sessionHandler.completeIncomingQos2Message(clientId, id)
             endpoint.publishComplete(id)
-            sessionHandler.publishMessage(msg)
-            updateSessionHandlerInFlight()
-        } else if (sessionHandler.isIncomingQos2Completed(clientId, id)) {
+        } else if (isCompleted) {
             // Already processed and completed, send duplicate PUBCOMP
             logger.fine { "Client [$clientId] Duplicate PUBREL received for already completed id [$id] - sending PUBCOMP" }
             endpoint.publishComplete(id)
@@ -1937,7 +2035,7 @@ class MqttClient(
                 vertx.setTimer(20) { check() }
             } else {
                 readPaused = false
-                s.resume()
+                if (!waitingForStore) s.resume()
             }
         }
         vertx.setTimer(20) { check() }
@@ -2147,7 +2245,8 @@ class MqttClient(
         // Periodic wakeup fallback: if the queue processing is idle but the client is connected,
         // ready, and has no active messages in flight, trigger a wakeup to fetch any expired/recovered locked messages!
         if (!isProcessingQueue && ready && endpoint.isConnected && inFlightCount() == 0) {
-            vertx.runOnContext { onMessageAvailable() }
+            // Not in parallel with the trigger and the PUBACKs, messages could overtake others
+            onConnection { onMessageAvailable() }
         }
     }
 
