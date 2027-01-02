@@ -380,6 +380,7 @@ class QueueStorePostgres(
                 val msgIds = mutableListOf<Long>()
 
                 connection.prepareStatement(fetchSql).use { ps ->
+                    planForEachExecution(ps)
                     ps.setString(1, clientId)
                     ps.setInt(2, limit)
                     val rs = ps.executeQuery()
@@ -394,6 +395,7 @@ class QueueStorePostgres(
 
                 if (msgIds.isNotEmpty()) {
                     connection.prepareStatement(lockSql).use { ps ->
+                        planForEachExecution(ps)
                         ps.setInt(1, visibilityTimeoutSeconds)
                         ps.setArray(2, connection.createArrayOf("bigint", msgIds.toTypedArray()))
                         ps.executeUpdate()
@@ -513,9 +515,9 @@ class QueueStorePostgres(
     }
 
     /**
-     * The plan that PostgreSQL keeps for a prepared statement can be from when the queue was short. In a long
-     * queue it then compares every message of the client with a whole list, or reads the whole table. That
-     * takes seconds, and all other writes wait.
+     * The plan that PostgreSQL keeps for a prepared statement can be from when the queue was short or empty. In a
+     * long queue it then compares every message of the client with a whole list, or reads the whole table. That
+     * takes milliseconds for each fetch and seconds for a deletion, and all other reads and writes wait.
      */
     private fun planForEachExecution(statement: PreparedStatement) {
         statement.unwrap(PGStatement::class.java).prepareThreshold = 0
