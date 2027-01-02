@@ -190,7 +190,7 @@ class InterestTracker(
         }
     }
 
-    // setSource replaces the filters of a static source (archive groups, redundancy provider).
+    // setSource replaces the filters of a static source (archive groups, Zenoh, redundancy provider).
     fun setSource(key: String, filters: Map<String, InterestClass>) {
         val owner = SourcePrefix + key
         val valid = filters.filterKeys { it.isNotEmpty() && !it.startsWith("$") && invalidReason(it) == null }

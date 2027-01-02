@@ -46,6 +46,14 @@ class ZenohSessionConfigTest {
     }
 
     @Test
+    fun `the queues of Zenoh are larger unless they are set or only new messages count`() {
+        fun size(settings: JsonObject) = ZenohSessionConfig(settings).create().getJson("transport/link/tx/queue/size/data")
+        assertEquals("16", size(client()))
+        assertEquals("2", size(client().put("Publish", JsonObject().put("CongestionControl", "drop"))))
+        assertEquals("4", size(client().put("Config", JsonObject("""{"transport": {"link": {"tx": {"queue": {"size": {"data": 4}}}}}}"""))))
+    }
+
+    @Test
     fun `errors and endpoint names contain no secrets`() {
         val secret = "s3cret"
         val endpoint = "tls/127.0.0.1:7447#connect_private_key_base64=$secret"
@@ -66,5 +74,66 @@ class ZenohSessionConfigTest {
         assertEquals(listOf("tls/127.0.0.1:7447"), config.endpointNames)
         assertEquals("Unable to connect to any of [tls/127.0.0.1:7447#***]!",
             config.reason(Exception("Unable to connect to any of [$endpoint]!  at /home/x/orchestrator.rs:386.")))
+    }
+
+    @Test
+    fun `secrets are hidden in every form in which Zenoh prints them`() {
+        // Zenoh sorts the parameters of an endpoint, drops empty ones and accepts metadata before them
+        listOf(
+            "tls/h:1;a_key=s3cret;b=2" to "tls/h:1;a_key=s3cret;b=2",
+            "tls/h:1#verify_name_on_connect=false;connect_private_key_base64=s3cret" to "tls/h:1#connect_private_key_base64=s3cret;verify_name_on_connect=false",
+            "tls/h:1#listen_private_key_base64=s3cret;;" to "tls/h:1#listen_private_key_base64=s3cret",
+            "tls/h:1?prio=1#b=2;a_key=s3cret" to "tls/h:1?prio=1#a_key=s3cret;b=2",
+            "tls/h:1#my_key=s3cret with, s3cret" to "tls/h:1#my_key=s3cret with, s3cret",
+        ).forEach { (endpoint, printed) ->
+            val connect = ZenohSessionConfig(client(endpoint))
+            assertEquals(listOf("tls/h:1"), connect.endpointNames)
+            assertEquals("Unable to connect to any of [tls/h:1#***, tcp/x:1]!", connect.reason(Exception("Unable to connect to any of [$printed, tcp/x:1]!")))
+            val listen = ZenohSessionConfig(client().put("Config", JsonObject().put("listen", JsonObject().put("endpoints", JsonArray().add(endpoint)))))
+            assertEquals("Can not open \"tls/h:1#***\"", listen.reason(Exception("Can not open \"$printed\"")))
+        }
+
+        // The user and password in one text, as in the configuration of other systems
+        val error = error(client().put("Config", JsonObject("""{"transport": {"auth": {"usrpwd": "admin:s3cret"}}}""")))
+        assertFalse(error, error.contains("s3cret"))
+
+        // Zenoh prints text with a quote in the escaped form
+        val quoted = ZenohSessionConfig(client().put("User", "u").put("Password", "s3\"cr\\et"))
+        assertEquals("invalid value: string \"***\"", quoted.reason(Exception("invalid value: string \"s3\\\"cr\\\\et\"")))
+        assertEquals("invalid value: ***", quoted.reason(Exception("invalid value: s3\"cr\\et")))
+        // A brace starts a dump of the configuration, but not inside of the password
+        assertEquals("wrong: ***", ZenohSessionConfig(client().put("User", "u").put("Password", "s3{cret")).reason(Exception("wrong: s3{cret")))
+    }
+
+    @Test
+    fun `a client waits longer for a slow link than its router`() {
+        fun waits(settings: JsonObject) = ZenohSessionConfig(settings).let { config ->
+            listOf("block/wait_before_close", "drop/wait_before_drop").map {
+                config.create().getJson("transport/link/tx/queue/congestion_control/$it")
+            } + config.maxBlockMs.toString()
+        }
+        val block = JsonObject("""{"transport": {"link": {"tx": {"queue": {"congestion_control": {"block": {"wait_before_close": 7000000}}}}}}}""")
+        // The values of a peer are the defaults of Zenoh
+        assertEquals(listOf("5000000", "1000", "5000"), waits(JsonObject()))
+        assertEquals(listOf("7000000", "1000", "7000"), waits(JsonObject().put("Config", block)))
+        assertEquals(listOf("15000000", "15000000", "15000"), waits(client()))
+        assertEquals(listOf("7000000", "7000000", "7000"), waits(client().put("Config", block)))
+        // Who chooses DROP prefers current messages to complete ones
+        assertEquals(listOf("15000000", "1000", "15000"), waits(client().put("Publish", JsonObject().put("CongestionControl", "drop"))))
+    }
+
+    @Test
+    fun `a peer with a login but without a list of users refuses connections`() {
+        fun refuses(mode: String, login: JsonObject, user: String? = "u") = ZenohSessionConfig(client().put("Mode", mode)
+            .put("User", user).put("Password", user).put("Config", JsonObject().put("transport", JsonObject().put("auth", JsonObject().put("usrpwd", login)))))
+            .refusesConnections
+
+        assertTrue(refuses("peer", JsonObject()))
+        assertTrue(refuses("peer", JsonObject().put("user", "u").put("password", "p"), user = null))
+        assertFalse(refuses("peer", JsonObject().put("dictionary_file", "/users.txt")))
+        assertFalse(refuses("peer", JsonObject(), user = null))
+        // Nobody connects to a client
+        assertFalse(refuses("client", JsonObject()))
+        assertFalse(ZenohSessionConfig(JsonObject()).refusesConnections)
     }
 }

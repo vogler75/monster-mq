@@ -20,7 +20,8 @@ class ZenohMessageEnvelopeTest {
             isQueued = false,
             clientId = "publisher-a",
             senderId = "publisher-a",
-            time = Instant.ofEpochMilli(123456789),
+            isWill = true,
+            time = Instant.ofEpochSecond(123456, 789_123_456),
             messageExpiryInterval = 60,
             payloadFormatIndicator = 0,
             contentType = "application/octet-stream",
@@ -44,6 +45,7 @@ class ZenohMessageEnvelopeTest {
         assertEquals(message.qosLevel, decoded.message.qosLevel)
         assertTrue(decoded.message.isRetain)
         assertTrue(decoded.message.isDup)
+        assertTrue(decoded.message.isWill)
         assertEquals(message.senderId, decoded.message.senderId)
         assertEquals(message.time, decoded.message.time)
         assertEquals(message.messageExpiryInterval, decoded.message.messageExpiryInterval)
@@ -61,6 +63,7 @@ class ZenohMessageEnvelopeTest {
         assertEquals("hello", decoded.message.getPayloadAsString())
         assertEquals(0, decoded.message.qosLevel)
         assertFalse(decoded.message.isRetain)
+        assertFalse(decoded.message.isWill)
         assertEquals("zenoh", decoded.message.clientId)
     }
 

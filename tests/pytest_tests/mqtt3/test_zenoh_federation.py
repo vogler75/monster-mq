@@ -4,7 +4,7 @@ The suite starts two brokers from broker/target (after "mvn package" in broker/)
 again. They are Zenoh peers on the loopback interface, so no router is needed.
 
 Set ZENOH_BROKER_A_PORT and ZENOH_BROKER_B_PORT to test two running brokers instead. Both must
-use the same Zenoh prefix/router and distinct NodeName values.
+use the same Zenoh prefix/router, distinct NodeName values and the Deny filter DENIED below.
 """
 
 import json
@@ -22,6 +22,8 @@ import pytest
 
 pytestmark = [pytest.mark.mqtt3, pytest.mark.integration, pytest.mark.external]
 
+
+DENIED = "test/zenoh-denied/#"
 
 BROKER_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../broker"))
 
@@ -50,6 +52,7 @@ def _start_broker(work_dir, name, listen, connect):
             "Enabled": True,
             "Mode": "peer",
             "Connect": connect,
+            "Deny": ["$SYS/#", DENIED],
             "Config": {
                 "listen": {"endpoints": [listen]},
                 "scouting": {"multicast": {"enabled": False}},
@@ -82,12 +85,13 @@ def _wait_until_started(process, port, log_file):
 
 
 @pytest.fixture(scope="module")
-def brokers(tmp_path_factory):
+def network(tmp_path_factory):
+    """The MQTT addresses of both brokers, and the Zenoh endpoint of the first one if it is known."""
     a = os.getenv("ZENOH_BROKER_A_PORT")
     b = os.getenv("ZENOH_BROKER_B_PORT")
     if a and b:
         host = os.getenv("MQTT_BROKER", "localhost")
-        yield (host, int(a)), (host, int(b))
+        yield ((host, int(a)), (host, int(b))), None
         return
     if not _java() or not os.path.isdir(os.path.join(BROKER_DIR, "target", "dependencies")):
         pytest.skip("Build the broker, or set ZENOH_BROKER_A_PORT and ZENOH_BROKER_B_PORT")
@@ -102,7 +106,7 @@ def brokers(tmp_path_factory):
             _wait_until_started(process, port, work_dir / f"{name}.log")
         # A peer tries an address again after a second if the other broker was slower
         time.sleep(3)
-        yield tuple(("127.0.0.1", port) for _, port in started)
+        yield tuple(("127.0.0.1", port) for _, port in started), endpoint
     finally:
         for process, _ in started:
             process.terminate()
@@ -111,6 +115,11 @@ def brokers(tmp_path_factory):
                 process.wait(timeout=15)
             except subprocess.TimeoutExpired:
                 process.kill()
+
+
+@pytest.fixture
+def brokers(network):
+    return network[0]
 
 
 def _client(name, address, broker_config):
@@ -187,21 +196,56 @@ def test_retained_message_is_available_on_remote_broker(broker_config, brokers):
             subscriber.disconnect()
 
 
-def test_denied_system_topic_stays_local(broker_config, brokers):
+def test_denied_topic_stays_local(broker_config, brokers):
     broker_a, broker_b = brokers
-    topic = f"$SYS/test/zenoh/{uuid.uuid4().hex}"
-    received = []
-    subscriber = _client("zenoh-denied-sub", broker_b, broker_config)
-    publisher = _client("zenoh-denied-pub", broker_a, broker_config)
+    name = uuid.uuid4().hex
+    denied, allowed = f"{DENIED[:-1]}{name}", f"test/zenoh/{name}"
+    received = {broker_a: [], broker_b: []}
+    clients = {address: _client("zenoh-denied", address, broker_config) for address in brokers}
     try:
-        subscriber.on_message = lambda _c, _u, msg: received.append(msg)
-        subscriber.subscribe(topic, qos=0)
+        for address, client in clients.items():
+            client.on_message = lambda _c, _u, msg, topics=received[address]: topics.append(msg.topic)
+            client.subscribe([(denied, 1), (allowed, 1)])
         time.sleep(0.5)
-        publisher.publish(topic, b"must-stay-local", qos=0).wait_for_publish(5)
-        time.sleep(1)
-        assert received == []
+        # Messages keep their order, so the denied one would arrive first
+        for topic in (denied, allowed):
+            clients[broker_a].publish(topic, b"v", qos=1).wait_for_publish(5)
+        deadline = time.time() + 5
+        while time.time() < deadline and not (received[broker_b] and len(received[broker_a]) == 2):
+            time.sleep(0.05)
+        assert received == {broker_a: [denied, allowed], broker_b: [allowed]}
     finally:
+        for client in clients.values():
+            client.loop_stop()
+            client.disconnect()
+
+
+def test_native_queries_with_any_characters(broker_config, network):
+    """The Java library of Zenoh cannot convert some keys. That must not stop the broker."""
+    zenoh = pytest.importorskip("zenoh")
+    brokers, endpoint = network
+    if not endpoint:
+        pytest.skip("The Zenoh endpoint of the running brokers is unknown")
+    topic = f"test/zenoh/{uuid.uuid4().hex}"
+    publisher = _client("zenoh-query", brokers[0], broker_config)
+    try:
+        publisher.publish(topic, b"stored", qos=1, retain=True).wait_for_publish(5)
+        config = zenoh.Config.from_json5(json.dumps({
+            "mode": "client",
+            "connect": {"endpoints": [endpoint]},
+            "scouting": {"multicast": {"enabled": False}},
+        }))
+        with zenoh.open(config) as session:
+            def query(key):
+                return list(session.get(f"monstermq/mqtt/{key}", timeout=10))
+
+            for key in ("\U0001F600/x", "\U0001F600/**", "a\0b", "a/\0/*"):
+                replies = query(key)
+                assert replies and all("unsupported characters" in r.err.payload.to_string() for r in replies), key
+            # It would not answer any more if the library had damaged its memory or ended the process
+            for _ in range(20):
+                assert b"stored" in [r.ok.payload.to_bytes() for r in query(topic)]
+    finally:
+        publisher.publish(topic, b"", qos=1, retain=True).wait_for_publish(5)
         publisher.loop_stop()
         publisher.disconnect()
-        subscriber.loop_stop()
-        subscriber.disconnect()

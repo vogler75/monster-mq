@@ -1,5 +1,6 @@
 package at.rocworks.peerlink.wire
 
+import at.rocworks.data.MessageOrigin
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.CodingErrorAction
@@ -41,6 +42,8 @@ const val PropContentType: Byte = 0x03
 const val PropResponseTopic: Byte = 0x08
 const val PropCorrelationData: Byte = 0x09
 const val PropUserProperty: Byte = 0x26
+// Not an MQTT property: an i64 number and the source of a MessageOrigin. Edge and older versions skip it
+const val PropOrigin: Byte = 0x60
 
 // Malformed errors (record.go: lines 77-106)
 val errRecordTruncated = MalformedRecordException("recLen beyond buffer")
@@ -56,6 +59,7 @@ val errTLV = MalformedRecordException("truncated property TLV")
 val errPropString = MalformedRecordException("invalid property string")
 val errPropLen = MalformedRecordException("property value too long")
 val errUserProp = MalformedRecordException("malformed user property")
+val errOrigin = MalformedRecordException("malformed origin")
 val errMonoAhead = MalformedRecordException("captureMonoMs after batch sourceMonoMs")
 
 class RecordOverrunException : WireException("peerlink/wire: record overruns the batch records region")
@@ -77,7 +81,8 @@ data class Record(
     var responseTopic: String = "",
     var correlationData: ByteArray = ByteArray(0),
     var user: List<UserProp> = emptyList(),
-    var payload: ByteArray = ByteArray(0)
+    var payload: ByteArray = ByteArray(0),
+    var origin: MessageOrigin? = null
 ) {
     fun validContent(): Boolean {
         if (!validTopic(topic) || !validString(clientID) || !validStringBytes(username)) return false
@@ -111,6 +116,11 @@ private fun propsSize(r: Record): Pair<Long, Boolean> {
         val v = u.value.toByteArray(Charsets.UTF_8).size
         if (k > MaxStringLen || v > MaxStringLen) return Pair(0L, false)
         n += TLVHeaderLen + 2 + k + v
+    }
+    r.origin?.let {
+        val l = it.source.toByteArray(Charsets.UTF_8).size
+        if (l > MaxStringLen) return Pair(0L, false)
+        n += TLVHeaderLen + 8 + l
     }
     return Pair(n, n <= 0xFFFFFFFFL)
 }
@@ -190,6 +200,11 @@ fun encodeRecord(dst: ByteArray, r: Record, offset: Int = 0): Int {
             o += kb.size
             System.arraycopy(vb, 0, dst, o, vb.size)
             o += vb.size
+        }
+        r.origin?.let {
+            val source = it.source.toByteArray(Charsets.UTF_8)
+            val value = ByteBuffer.allocate(8 + source.size).order(ByteOrder.LITTLE_ENDIAN).putLong(it.number).put(source).array()
+            o = putTLV(dst, o, PropOrigin, value)
         }
     }
     System.arraycopy(r.payload, 0, dst, o, pl)
@@ -286,6 +301,15 @@ class RecordView {
 
     fun propIter(): PropIter = PropIter(props)
 
+    fun origin(): MessageOrigin? {
+        val it = propIter()
+        while (it.hasNext()) {
+            val item = it.next() ?: break
+            if (item.id == PropOrigin) return splitOrigin(item.value)
+        }
+        return null
+    }
+
     fun toRecord(): Record {
         val r = Record(
             flags = flags,
@@ -315,6 +339,7 @@ class RecordView {
             }
         }
         r.user = userList
+        r.origin = origin()
         return r
     }
 }
@@ -402,6 +427,7 @@ fun validateProps(block: ByteArray): Int {
                 if (pair.second.size > MaxStringLen) throw errPropLen
                 if (!validStringBytes(pair.first) || !validStringBytes(pair.second)) throw errPropString
             }
+            PropOrigin -> splitOrigin(item.value) ?: throw errOrigin
             else -> unknown++
         }
     }
@@ -447,6 +473,13 @@ fun splitUserProperty(value: ByteArray): Pair<ByteArray, ByteArray>? {
     val v = ByteArray(vLen)
     System.arraycopy(value, 2 + kLen, v, 0, vLen)
     return Pair(key, v)
+}
+
+fun splitOrigin(value: ByteArray): MessageOrigin? {
+    if (value.size <= 8 || value.size > 8 + MaxStringLen) return null
+    val source = value.copyOfRange(8, value.size)
+    if (!validStringBytes(source)) return null
+    return MessageOrigin(String(source, Charsets.UTF_8), ByteBuffer.wrap(value).order(ByteOrder.LITTLE_ENDIAN).getLong())
 }
 
 // RecordIter (record.go: lines 579-641)

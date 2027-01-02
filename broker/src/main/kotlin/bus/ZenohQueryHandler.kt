@@ -6,6 +6,7 @@ import io.vertx.core.json.JsonArray
 import io.vertx.core.json.JsonObject
 import io.zenoh.bytes.Encoding
 import io.zenoh.bytes.ZBytes
+import io.zenoh.exceptions.ZError
 import io.zenoh.keyexpr.KeyExpr
 import io.zenoh.query.Query
 import io.zenoh.query.ReplyErrOptions
@@ -80,17 +81,32 @@ internal class ZenohQueryHandler(
     ) { task -> Thread(task, "zenoh-query-${threadNumber.incrementAndGet()}").apply { isDaemon = true } }
         .apply { allowCoreThreadTimeOut(true) }
 
-    /** Does not block. */
-    fun handle(zenohQuery: Query) {
+    /**
+     * Does not block. Nothing may be thrown here: after an exception in a callback, zenoh-java frees the query twice,
+     * which can crash the process.
+     *
+     * @param isResponsible whether this call answers a query with that key, as Zenoh can deliver a query several times
+     */
+    fun handle(zenohQuery: Query, isResponsible: (KeyExpr) -> Boolean) {
         val query = PendingQuery(zenohQuery)
         pending.add(query)
         try {
-            workers.execute { answer(query) }
+            // Keys with NUL or with characters above U+FFFF arrive, but zenoh-java cannot use them
+            val key = try { KeyExpr.tryFrom(query.key) } catch (_: ZError) { null }
+            when {
+                key == null || !ZenohTopicMapper.isShortEnough(query.key) -> fail(query, "The key is too long or contains unsupported characters")
+                ZenohTopicMapper.isTooComplex(query.key) -> fail(query, "The query has too many wildcards")
+                isResponsible(key) -> workers.execute { answer(query) }
+                else -> query.finish { it.close() }.also { pending.remove(query) }
+            }
         } catch (_: RejectedExecutionException) {
             if (workers.isShutdown) fail(query, SHUTDOWN) else {
                 overloadWarning.warn { "Rejected the Zenoh query [${query.key}]: ${limits.maxQueued} queries are already waiting" }
                 fail(query, "Too many queries")
             }
+        } catch (error: Throwable) {
+            queryWarning.warn { "Failed to accept the Zenoh query [${query.key}]: $error" }
+            fail(query, "The query failed")
         }
     }
 
@@ -157,11 +173,8 @@ internal class ZenohQueryHandler(
             val queriedTopic = ZenohTopicMapper.mapToMqttTopic(queryKey, localPrefix, remotePrefix)
             return { it == queriedTopic }
         }
-        val query = KeyExpr.tryFrom(queryKey)
-        return { topic ->
-            val key = ZenohTopicMapper.mapToZenohKey(topic, localPrefix, remotePrefix)
-            key != null && query.intersects(KeyExpr.tryFrom(key))
-        }
+        val query = ZenohKeyPattern(queryKey)
+        return { topic -> ZenohTopicMapper.mapToZenohKey(topic, localPrefix, remotePrefix)?.let(query::matches) ?: false }
     }
 
     private fun replyMessage(query: PendingQuery, message: BrokerMessage) {
@@ -174,9 +187,10 @@ internal class ZenohQueryHandler(
 
     /** All messages in one document, because zenoh-java accepts only one reply per query. */
     private fun replyDocument(query: PendingQuery, result: Result) {
-        val replyKey = KeyExpr.tryFrom(ZenohTopicMapper.replyKey(query.key, brokerId))
+        val key = ZenohTopicMapper.replyKey(query.key, brokerId)
         // zenoh-java 1.9.0 frees the query twice after a rejected reply, which can crash the process
-        check(replyKey.intersects(KeyExpr.tryFrom(query.key))) { "The reply key [$replyKey] does not match" }
+        check(ZenohKeyPattern(query.key).matches(key) && ZenohTopicMapper.isShortEnough(key)) { "The reply key [$key] is not valid" }
+        val replyKey = KeyExpr.tryFrom(key)
         val document = JsonObject()
             .put("brokerId", brokerId)
             .put("truncated", result.truncated)

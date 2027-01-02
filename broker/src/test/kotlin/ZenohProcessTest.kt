@@ -2,9 +2,16 @@ package at.rocworks
 
 import io.vertx.core.json.JsonArray
 import io.vertx.core.json.JsonObject
+import io.zenoh.Config
+import io.zenoh.Zenoh
+import io.zenoh.handlers.Callback
+import io.zenoh.keyexpr.KeyExpr
+import io.zenoh.sample.Sample
 import org.eclipse.paho.client.mqttv3.IMqttDeliveryToken
+import org.eclipse.paho.client.mqttv3.MqttAsyncClient
 import org.eclipse.paho.client.mqttv3.MqttCallback
 import org.eclipse.paho.client.mqttv3.MqttClient
+import org.eclipse.paho.client.mqttv3.MqttConnectOptions
 import org.eclipse.paho.client.mqttv3.MqttMessage
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence
 import org.junit.After
@@ -146,6 +153,61 @@ class ZenohProcessTest {
             late.isNotEmpty()
         }
         assertEquals(listOf("plant/retained=kept retained"), late)
+    }
+
+    @Test
+    fun `acknowledged messages reach Zenoh although the broker stops`() {
+        val endpoint = "tcp/127.0.0.1:${freePort()}"
+        fun startBroker(name: String, link: TcpLink) = Broker(name, JsonObject().put("Zenoh", JsonObject().put("Enabled", true)
+            .put("Mode", "client").put("Connect", JsonArray().add("tcp/127.0.0.1:${link.port}")))).also { it.awaitStart() }
+        // Returns after the broker has acknowledged all messages
+        fun Broker.publish(numbers: List<String>) {
+            val client = MqttAsyncClient("tcp://127.0.0.1:$port", "publisher", MemoryPersistence())
+            client.connect(MqttConnectOptions().apply { maxInflight = 1_000 }).waitForCompletion(20_000)
+            numbers.map { client.publish("x/$it", ByteArray(65_536), 1, false) }.forEach { it.waitForCompletion(20_000) }
+            client.disconnect().waitForCompletion(20_000)
+            client.close()
+        }
+        val received = CopyOnWriteArrayList<String>()
+        Zenoh.open(Config.fromJson("""{"mode": "router", "listen": {"endpoints": ["$endpoint"]}, "scouting": {"multicast": {"enabled": false}}}""")).use { router ->
+            router.declareSubscriber(KeyExpr.tryFrom("**"), Callback<Sample> { received.add(it.keyExpr.toString().substringAfterLast('/')) })
+            // More than the network buffers can take, so that some of them still wait in the broker
+            TcpLink(endpoint.substringAfterLast(':').toInt(), bytesPerSecond = 10_000_000).use { link ->
+                val broker = startBroker("a", link)
+                val numbers = (1..180).map { "$it" }
+                broker.publish(numbers)
+                broker.process.destroy()
+                assertTrue("The broker does not stop", broker.process.waitFor(20, TimeUnit.SECONDS))
+                await("the last message") { received.lastOrNull() == numbers.last() }
+                assertEquals(numbers, received)
+            }
+
+            // If the network is too slow for this, the broker stops nevertheless and says so
+            TcpLink(endpoint.substringAfterLast(':').toInt(), bytesPerSecond = 100_000).use { link ->
+                val broker = startBroker("b", link)
+                broker.publish((1..180).map { "$it" })
+                broker.process.destroy()
+                assertTrue("The broker does not stop", broker.process.waitFor(20, TimeUnit.SECONDS))
+                assertTrue(broker.log, Regex("Discarded \\d+ messages that Zenoh could not send").containsMatchIn(broker.log))
+            }
+        }
+    }
+
+    @Test
+    fun `the broker runs with the low latency transport of Zenoh`() {
+        val endpoint = "tcp/127.0.0.1:${freePort()}"
+        val lowLatency = JsonObject("""{"scouting": {"multicast": {"enabled": false}}, "transport": {"unicast": {"lowlatency": true, "qos": {"enabled": false}}}}""")
+        val received = CopyOnWriteArrayList<String>()
+        // Connected before the broker looks for the links that are already open
+        Zenoh.open(Config.fromJson(lowLatency.copy().put("mode", "peer").put("listen", JsonObject().put("endpoints", JsonArray().add(endpoint))).encode())).use { node ->
+            node.declareSubscriber(KeyExpr.tryFrom("**"), Callback<Sample> { received.add(it.keyExpr.toString()) })
+            val broker = Broker("a", JsonObject().put("Zenoh", JsonObject().put("Enabled", true)
+                .put("Connect", JsonArray().add(endpoint)).put("Config", lowLatency)))
+            broker.awaitStart()
+            broker.client().send("x", "v")
+            await("the message") { "monstermq/mqtt/x" in received }
+            assertTrue(broker.log, broker.process.isAlive)
+        }
     }
 
     @Test

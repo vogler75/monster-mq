@@ -81,7 +81,7 @@ retained store. The other subsystems are controlled by `PeerLink.Receive`:
 
 | Subsystem | Default | Key |
 |---|---|---|
-| Internal bus (GraphQL subscriptions, flows, Zenoh) | gets replicas | `Bus: true` |
+| Internal bus (GraphQL subscriptions, flows) | gets replicas | `Bus: true` |
 | Archive groups | get replicas | `Archive: true` (set `false` when both brokers archive into one shared database) |
 | Outbound bridges (MQTT client, Kafka, NATS, …) | do **not** forward replicas (loop guard) | `BridgeOutbound: false` |
 | Offline queues of persistent sessions | get replicas (a session that reconnects on the other broker loses nothing) | `Queue: true` |
@@ -321,7 +321,7 @@ How replicas are applied on this broker.
 
 | Key | Default | Description |
 |---|---|---|
-| `Bus` | `true` | Deliver replicas to the internal bus (GraphQL subscriptions, flows, Zenoh). |
+| `Bus` | `true` | Deliver replicas to the internal bus (GraphQL subscriptions, flows). |
 | `BridgeOutbound` | `false` | Let outbound bridges (MQTT client, Kafka, NATS, …) forward replicas. Loop risk, see [Loop guards](#8-loop-guards). |
 | `Archive` | `true` | Archive groups store replicas. |
 | `Queue` | `true` | Offline persistent sessions queue replicas. |
@@ -497,31 +497,52 @@ replica into a new publish, which is then forwarded like any other:
 
 PeerLink and Zenoh federation can run on the same broker:
 
-- Replicas received through PeerLink reach Zenoh subject to `Zenoh.Allow` /
-  `Zenoh.Deny`.
+- Messages received through PeerLink reach Zenoh subject to `Zenoh.Allow` /
+  `Zenoh.Deny`. `PeerLink.Receive` has no setting for this. With
+  [interest routing](#13-interest-routing), the broker asks its sources for all
+  topics in `Zenoh.Allow`, even if none of its own clients needs them. A retained
+  snapshot stays on the broker that pulled it, because the brokers behind Zenoh
+  can already have newer values.
 - Messages arriving through Zenoh are captured into the PeerLink log subject
   to `Capture.Include` / `Exclude`.
-- A message that crossed a PeerLink hop carries its origin (`peerSource`) and
+- A message that crossed a PeerLink hop carries its source (`peerSource`) and
   is never captured into another PeerLink log.
 - Two Core brokers may be linked by both. Each message is applied once on every
   broker, whichever copy arrives first, and it does not come back to its
-  publisher. `zenohDupSkipped` in the status counts the replicas that were
-  skipped because the Zenoh copy was faster.
+  publisher. `zenohDupSkipped` in the status counts the skipped replicas.
+- The settings in `PeerLink.Receive` apply to all messages that were published
+  on a broker in `Peers`, also if the copy from Zenoh is faster.
+- If a client has moved to this broker, the last will that the other one
+  publishes late is ignored on both links, and the current status is sent again.
 
-To recognize the copies, a Core broker with Zenoh writes a sequence number into
-the sub-millisecond digits of the publication time in its PeerLink records. The
-protocol is unchanged, and Edge brokers see a normal time. Limits:
+To recognize the copies, a Core broker with Zenoh gives each message an id: its
+`NodeId` and an increasing number. Zenoh carries it in the attachment, and
+PeerLink in the record property `0x60`, which Edge and earlier versions skip.
+Limits:
 
-- All Core brokers need a version that does this. Records of older ones are
-  still applied, but can arrive twice.
-- A broker remembers a message for `Zenoh.Deduplication.TtlSeconds` (300 s) and
-  at most `CacheSize` messages. Replicas that PeerLink delivers later than that,
-  after a long outage, are applied again.
+- All Core brokers need a version that does this. Messages from older ones can
+  arrive twice.
+- A broker remembers an id for `Zenoh.Deduplication.TtlSeconds` (300 s) and at
+  most `CacheSize` of them. Copies that arrive later, after a long outage, are
+  applied again.
+- If one link still delivers the backlog of an outage and the other one is
+  already up to date, old messages arrive after newer ones. The newest message
+  of such a topic is then delivered a second time, so that subscribers and the
+  retained store end with the current value.
+- This only works if the topic is published on one broker. If several brokers
+  publish on it, the message that arrives last wins, and after an outage that can
+  be an older one. As the backlog also goes to Zenoh, brokers without an outage
+  can be affected too. The retained message is then outdated until the topic is
+  published again.
+- A broker passes messages from PeerLink on to Zenoh even if it already got them
+  from there, because others may have missed them. It leaves that out while more
+  than a quarter of the [Zenoh queue](zenoh.md#congestion-and-interruptions) is
+  in use, so that the backlog of an outage does not push out new messages.
 - Messages of native Zenoh applications are recognized by the timestamp that a
   Zenoh router adds. Without a router (peer mode), brokers linked by both get
   them more than once. Exclude these topics with `Capture.Exclude`.
-- A retained snapshot that a broker pulls through PeerLink is forwarded to
-  Zenoh as new messages. Its source ignores them.
+- An Edge broker does not know the id. If it pulls from two brokers of the same
+  federation, it gets the messages twice, so let it pull from one of them.
 
 ---
 
@@ -634,7 +655,8 @@ Common messages:
   removed on the consumer. After an outage longer than the log, run the
   resync, then clear or republish the remaining topics by hand.
 - Retained values from snapshots and archive rows of replicas are dated with
-  the source's clock. Synchronise the brokers with NTP; a difference above
+  the source's clock. If it differs from the own one by 1 s or more, archive rows
+  get the own time instead. Synchronise the brokers with NTP; a difference above
   1 s is logged (`clockSkewMs`).
 - A network client whose CONNECT username is not valid UTF-8 is forwarded
   without its username (`log.usernameStripped`).
@@ -672,6 +694,7 @@ What a broker announces:
 | GraphQL subscriptions and other internal bus listeners | volatile, only with `Receive.Bus: true` |
 | Outbound bridges (MQTT client) | volatile, only with `Receive.BridgeOutbound: true` |
 | Archive groups | persistent, only with `Receive.Archive: true` |
+| Zenoh federation (`Zenoh.Allow`) | persistent |
 
 Never announced: PeerLink's own clients, `$` filters (no `$share` support on
 this broker) and invalid filters (empty, not UTF-8, longer than

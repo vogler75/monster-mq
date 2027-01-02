@@ -16,6 +16,7 @@ Zenoh:
   Mode: peer
   # Connect:
   #   - "tls/router.example.org:7447#root_ca_certificate_file=/etc/monstermq/ca.pem"
+  # A peer also needs a file with all users, see "User and password" in doc/zenoh.md
   # User: broker-a
   # Password: change-me
   # true: stop the broker if the first connection attempt fails. Default: keep trying in the background
@@ -34,7 +35,8 @@ Zenoh:
   Deduplication:
     CacheSize: 100000
     TtlSeconds: 300
-  # QOS: QoS 0 is dropped on a congested link, QoS 1 and 2 wait in a bounded queue
+  # QOS: on a congested link, QoS 0 is dropped and QoS 1 and 2 wait in a bounded queue. If it is full, slow nodes
+  # can lose QoS 1 and 2 messages too
   Publish:
     CongestionControl: QOS
     MaxQueued: 100000

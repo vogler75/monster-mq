@@ -6,6 +6,7 @@ import io.zenoh.Session
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.logging.Logger
+import kotlin.concurrent.thread
 
 /**
  * Keeps one Zenoh session open. Until the first success it tries again with increasing delays; after that Zenoh
@@ -14,13 +15,16 @@ import java.util.logging.Logger
  * @param open opens a new session and may block
  * @param reason describes an error without secrets
  * @param setUp declares everything on a new session and returns what has to be stopped before the session is closed
+ * @param retry whether further attempts follow after the first one has failed
  */
 internal class ZenohConnection(
     private val description: String,
     private val open: () -> Session,
     private val setUp: (Session) -> AutoCloseable,
     private val reason: (Throwable) -> String,
+    private val links: ZenohLinks,
     private val logger: Logger,
+    private val retry: Boolean = true,
     private val firstDelayMs: Long = 1_000,
     private val maxDelayMs: Long = 60_000
 ) {
@@ -36,12 +40,9 @@ internal class ZenohConnection(
     var session: Session? = null
         private set
 
-    /** Whether the session has a link to a router or peer. Updated every second. */
-    @Volatile
-    var isLinked = false
-        private set
+    private var isConnected = false
 
-    /** Returns the result of the first attempt. After a failure the next attempts follow until [close]. */
+    /** Returns the result of the first attempt. */
     fun start(): Future<Void> {
         executor.execute(::connect)
         return firstAttempt.future()
@@ -57,20 +58,21 @@ internal class ZenohConnection(
                     return
                 }
                 try {
+                    links.observe(opened)
                     resources = setUp(opened)
                 } catch (error: Throwable) {
                     opened.close()
                     throw error
                 }
                 session = opened
-                isLinked = hasLink(opened)
+                isConnected = links.hasNodes
             }
-            logger.info("Zenoh session opened $description" + if (isLinked) "" else ", no other Zenoh node found yet")
+            logger.info("Zenoh session opened $description" + if (isConnected) "" else ", no other Zenoh node found yet")
             executor.scheduleWithFixedDelay(::observe, OBSERVE_MS, OBSERVE_MS, TimeUnit.MILLISECONDS)
             firstAttempt.tryComplete()
         } catch (error: Throwable) {
             synchronized(lock) {
-                if (!isClosed) {
+                if (!isClosed && retry) {
                     retryWarning.warn { "Unable to open the Zenoh session $description, trying again in the background: ${reason(error)}" }
                     executor.schedule(::connect, nextDelayMs, TimeUnit.MILLISECONDS)
                     nextDelayMs = (nextDelayMs * 2).coerceAtMost(maxDelayMs)
@@ -81,18 +83,11 @@ internal class ZenohConnection(
     }
 
     private fun observe() {
-        try {
-            val linked = synchronized(lock) { hasLink(session ?: return) }
-            if (linked == isLinked) return
-            isLinked = linked
-            if (linked) logger.info("Zenoh is connected to another node")
-            else logger.warning("Zenoh has lost the connection to all other nodes. Messages are not federated until it is back")
-        } catch (error: Exception) {
-            logger.fine { "Unable to read the state of the Zenoh session: ${reason(error)}" }
-        }
+        if (links.hasNodes == isConnected) return
+        isConnected = !isConnected
+        if (isConnected) logger.info("Zenoh is connected to another node")
+        else logger.warning("Zenoh has lost the connection to all other nodes. Messages wait for it for up to 30 seconds")
     }
-
-    private fun hasLink(session: Session): Boolean = session.info().run { routersZid().isNotEmpty() || peersZid().isNotEmpty() }
 
     /** Does not wait for an attempt that is still running. Its session is closed as soon as it opens. */
     fun close() {
@@ -100,15 +95,17 @@ internal class ZenohConnection(
             isClosed = true
             executor.shutdownNow()
             firstAttempt.tryFail("The broker is shutting down")
-            isLinked = false
+            links.clear()
             session.also { session = null }
         }
         resources?.close()
         resources = null
-        opened?.close()
+        // Zenoh waits for up to 10 seconds if another node does not answer a connection attempt
+        if (opened != null) thread(isDaemon = true, name = "zenoh-close") { opened.close() }.join(MAX_CLOSE_MS)
     }
 
     private companion object {
         const val OBSERVE_MS = 1_000L
+        const val MAX_CLOSE_MS = 3_000L
     }
 }

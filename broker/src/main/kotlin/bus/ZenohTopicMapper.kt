@@ -1,7 +1,5 @@
 package at.rocworks.bus
 
-import io.zenoh.keyexpr.KeyExpr
-
 /**
  * Translates between local MQTT names and Zenoh key expressions.
  *
@@ -13,6 +11,8 @@ object ZenohTopicMapper {
 
     private const val EMPTY_LEVEL = "%00"
 
+    private const val MAX_BYTES = 65_535
+
     // Besides the characters Zenoh forbids:
     // - a leading @ marks a level that Zenoh wildcards do not match
     // - zenoh-java rejects code points above U+FFFF in key expressions
@@ -20,8 +20,12 @@ object ZenohTopicMapper {
     private val toEscape = Regex("""[*$?]|^@|^%(?=40|00$)|%(?=24|25|2A|3F|F[0-4])|[\x{10000}-\x{10FFFF}]""")
     private val notPlain = Regex("""[^A-Za-z0-9._-]+""")
     private val escaped = Regex("""^%40|%(?:24|25|2A|3F)|%F[0-4](?:%[89AB][0-9A-F]){3}""")
+    private val wildcard = Regex("""\*\*|\$\*|\*""")
 
-    /** Maps a concrete MQTT topic to its Zenoh key, or null if it is outside [localPrefix] or not a valid topic. */
+    /**
+     * Maps a concrete MQTT topic to its Zenoh key, or null if it is outside [localPrefix] or not a valid topic. The
+     * encoding can make the key too long for Zenoh, see [isShortEnough].
+     */
     fun mapToZenohKey(topic: String, localPrefix: String, remotePrefix: String): String? {
         if (!isConcreteTopic(topic)) return null
         return replacePrefix(topic, localPrefix.trim('/'), remotePrefix.trim('/')) { mapLevels(it, ::encodeLevel) }
@@ -35,6 +39,27 @@ object ZenohTopicMapper {
         if (zenohKey.contains('*')) return null
         return replacePrefix(zenohKey, remotePrefix.trim('/'), localPrefix.trim('/')) { mapLevels(it, ::decodeLevel) }
             ?.takeIf(::isConcreteTopic)
+    }
+
+    /**
+     * Whether a topic or key has at most 65,535 bytes, the limit of both MQTT and Zenoh. Zenoh does not report a longer
+     * key as an error: its native code aborts the whole process.
+     */
+    fun isShortEnough(text: String): Boolean =
+        // A character of a Java string needs at most three bytes
+        text.length <= MAX_BYTES / 3 || text.toByteArray(Charsets.UTF_8).size <= MAX_BYTES
+
+    /**
+     * Whether a reply to this query could keep a thread busy for hours or overflow its stack: zenoh-java compares the
+     * key of every reply with the query in the way that [ZenohKeyPattern] avoids. Within these limits, which are far
+     * above what a useful query needs, it takes some milliseconds at most.
+     */
+    fun isTooComplex(queryKey: String): Boolean {
+        if (!queryKey.contains('*')) return false
+        val levels = queryKey.split('/')
+        val multiLevelWildcards = levels.count { it == "**" }
+        return queryKey.length > 2_000 || multiLevelWildcards > 4 ||
+            multiLevelWildcards > 0 && levels.any { level -> level.removeSuffix("$*").count { it == '$' } > 1 }
     }
 
     /**
@@ -56,15 +81,12 @@ object ZenohTopicMapper {
         val first = query.firstOrNull() ?: return emptyList()
         val rest = query.drop(1)
         return when {
-            // KeyExpr knows the special cases, such as levels starting with @ that wildcards do not match
-            first == "**" -> afterLevel(rest, level) + if (levelMatches("*", level)) listOf(query) else emptyList()
-            levelMatches(first, level) -> listOf(rest)
+            // ZenohKeyPattern knows the special cases, such as levels starting with @ that wildcards do not match
+            first == "**" -> afterLevel(rest, level) + if (ZenohKeyPattern("*").matches(level)) listOf(query) else emptyList()
+            ZenohKeyPattern(first).matches(level) -> listOf(rest)
             else -> emptyList()
         }
     }
-
-    private fun levelMatches(pattern: String, level: String): Boolean =
-        pattern == level || (pattern.contains('*') && KeyExpr.tryFrom(pattern).intersects(KeyExpr.tryFrom(level)))
 
     private fun storeFilter(query: List<String>, localPrefix: String): String? {
         val end = query.indexOf("**")
@@ -76,13 +98,15 @@ object ZenohTopicMapper {
     }
 
     /**
-     * Key for the reply of a broker to a query with wildcards: each wildcard is replaced with the broker id. The key
-     * matches the query, as Zenoh requires, and differs between brokers, so Zenoh does not drop a reply as a duplicate.
+     * Key for the reply of a broker to a query with wildcards: the broker id replaces the first wildcard and _ the
+     * others. The key matches the query, as Zenoh requires, and differs between brokers, so Zenoh does not drop a reply
+     * as a duplicate. With the id in place of every wildcard, a short query would give a very long key.
      */
     fun replyKey(queryKey: String, brokerId: String): String {
-        val id = notPlain.replace(brokerId, ::percentEncode)
-        // $* stands for a part of a level, so it must be replaced before *
-        return queryKey.replace("$*", id).replace("**", id).replace("*", id)
+        var isFirst = true
+        return wildcard.replace(queryKey) {
+            if (isFirst) notPlain.replace(brokerId, ::percentEncode).also { isFirst = false } else "_"
+        }
     }
 
     /** The MQTT filter for the topics that match both filters, or null if there are none. Ignores the rule for `$`. */
@@ -110,21 +134,24 @@ object ZenohTopicMapper {
     /** Maps a local MQTT filter to a Zenoh key expression, or null if it matches nothing below [localPrefix]. */
     fun subscriptionKey(localFilter: String, localPrefix: String, remotePrefix: String): String? {
         val filter = restrictToPrefix(localFilter, localPrefix) ?: return null
-        return replacePrefix(filter, localPrefix.trim('/'), remotePrefix.trim('/')) { subscriptionKey("", it) }
+        // What is left below the prefix can be an empty level: the filter data/ with the prefix data
+        return replacePrefix(filter, localPrefix.trim('/'), remotePrefix.trim('/'), ::encodeFilter)
     }
 
     /** Maps an MQTT filter relative to the prefixes to a Zenoh key expression below [prefix]. */
     fun subscriptionKey(prefix: String, mqttFilter: String): String {
         requireValidFilter(mqttFilter)
-        val zenohFilter = mapLevels(mqttFilter) { level ->
-            when (level) {
-                "+" -> "*"
-                "#" -> "**"
-                else -> encodeLevel(level)
-            }
-        }
+        val zenohFilter = encodeFilter(mqttFilter)
         val prefixTrimmed = prefix.trim('/')
         return if (prefixTrimmed.isEmpty()) zenohFilter else "$prefixTrimmed/$zenohFilter"
+    }
+
+    private fun encodeFilter(mqttFilter: String): String = mapLevels(mqttFilter) { level ->
+        when (level) {
+            "+" -> "*"
+            "#" -> "**"
+            else -> encodeLevel(level)
+        }
     }
 
     /**
@@ -157,6 +184,8 @@ object ZenohTopicMapper {
     }
 
     internal fun includes(covering: String, candidate: String): Boolean {
+        // MQTT: a wildcard in the first level does not match topics starting with $
+        if (candidate.startsWith('$') && (covering.startsWith('+') || covering.startsWith('#'))) return false
         val a = covering.split('/')
         val b = candidate.split('/')
         var index = 0
@@ -208,9 +237,13 @@ object ZenohTopicMapper {
         path.split('/').joinToString("/") { convert(it) }
 
     private fun isConcreteTopic(topic: String): Boolean =
-        topic.isNotEmpty() && topic.none { it == '+' || it == '#' || it == '\u0000' }
+        topic.isNotEmpty() && topic.none { it == '+' || it == '#' || it == '\u0000' } && isShortEnough(topic) && isUnicode(topic)
 
-    private fun requireValidFilter(mqttFilter: String) {
+    /** A Java string can contain half of a character, for example from a JSON escape. It has no UTF-8 form. */
+    private fun isUnicode(text: String): Boolean = text.none(Char::isSurrogate) || Charsets.UTF_8.newEncoder().canEncode(text)
+
+    /** Throws an [IllegalArgumentException] if [mqttFilter] is no legal topic filter. */
+    fun requireValidFilter(mqttFilter: String) {
         require(mqttFilter.isNotEmpty()) { "MQTT topic filter must not be empty" }
         val levels = mqttFilter.split('/')
         levels.forEachIndexed { index, level ->

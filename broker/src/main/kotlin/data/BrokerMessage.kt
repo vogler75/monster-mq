@@ -24,6 +24,18 @@ data class PeerForward(
     val snapshot: Boolean = false
 ) : Serializable
 
+/**
+ * Identifies a message on all links between brokers, so that its copies can be recognized.
+ *
+ * @param source who has published the message: a broker or the key of a native Zenoh application. For a broker with
+ *   PeerLink it is the NodeId, which may be followed by / and the epoch of its log. Any other source starts with /
+ * @param number increases with every message of the source, so it also tells which of two messages is newer
+ */
+data class MessageOrigin(val source: String, val number: Long) {
+    /** The PeerLink NodeId of the publisher, or null if it has none. */
+    val nodeId: String? get() = source.substringBefore('/').ifEmpty { null }
+}
+
 class BrokerMessage(
     var messageUuid: String = Utils.getUuid(),
     val messageId: Int = 0,
@@ -53,8 +65,8 @@ class BrokerMessage(
     // Outbound QoS 1/2 state of a queued message, read from the queue store: 0 = not sent yet,
     // 1 = PUBLISH sent with packet id messageId, 2 = PUBREC received (PUBREL pending)
     val deliveryStage: Int = 0,
-    // Identifies the message on all links between brokers, see MessageStamp. Only set with an external message bus
-    @Transient var stamp: Long? = null
+    // Only set if several links can deliver the message to another broker
+    @Transient var origin: MessageOrigin? = null
 ): Serializable {
     
     init {
@@ -79,7 +91,7 @@ class BrokerMessage(
     }
     
     companion object {
-        // Disk queues contain serialized messages. This is the id that Java derived before the field stamp was added
+        // Disk queues contain serialized messages. This is the id that Java derived before the field origin was added
         private const val serialVersionUID = -1850992759868744140L
 
         fun getPayloadFromBase64(s: String): ByteArray = Base64.getDecoder().decode(s)
@@ -256,11 +268,11 @@ class BrokerMessage(
         isWill: Boolean = this.isWill,
         username: String? = this.username,
         deliveryStage: Int = this.deliveryStage,
-        stamp: Long? = this.stamp
+        origin: MessageOrigin? = this.origin
     ): BrokerMessage = BrokerMessage(
         messageUuid, messageId, topicName, payload, qosLevel, isRetain, isDup, isQueued, clientId, senderId, time,
         messageExpiryInterval, payloadFormatIndicator, contentType, responseTopic, correlationData, userProperties, originNodeId,
-        peer, peerSource, isWill, username, deliveryStage, stamp
+        peer, peerSource, isWill, username, deliveryStage, origin
     )
 
     // The clone functions return this instance when nothing changes, BrokerMessage is immutable

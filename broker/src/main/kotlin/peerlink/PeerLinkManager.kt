@@ -2,7 +2,10 @@ package at.rocworks.peerlink
 
 import at.rocworks.Utils
 import at.rocworks.bus.IMessageBus
+import at.rocworks.bus.MessageCopies
 import at.rocworks.data.BrokerMessage
+import at.rocworks.data.MessageOrigin
+import at.rocworks.data.PeerForward
 import at.rocworks.handlers.MessageHandler
 import at.rocworks.handlers.SessionHandler
 import at.rocworks.peerlink.config.*
@@ -35,6 +38,8 @@ class PeerLinkManager(
     val hook: CaptureHook
     var server: PeerServer? = null
     val pullers = mutableMapOf<String, Puller>()
+    // Also without Zenoh, because two sources can send a message that one of them got through Zenoh
+    val copies: MessageCopies = messageBus.copies ?: MessageCopies(nodeId)
     var onStateChange: (() -> Unit)? = null
     // Remote interest of the consumers served by this node; null when PeerLink.Interest is disabled.
     val interest: InterestTable?
@@ -131,6 +136,7 @@ class PeerLinkManager(
                 maxRecordAgeMs = config.receive.maxRecordAgeMs.toLong(),
                 markReplicas = config.receive.markReplicas,
                 fetchMaxRecords = config.fetch.getMaxRecords(),
+                manager = this,
                 pace = Pacer(
                     factor = config.receive.getCatchUpRateFactor(),
                     maxRate = config.receive.maxApplyRate.toDouble()
@@ -151,6 +157,25 @@ class PeerLinkManager(
 
     fun capture(message: BrokerMessage) {
         hook.capture(message)
+    }
+
+    /**
+     * Whether the rules in Receive apply to a message. This depends on its publisher and not on the link, because
+     * otherwise the faster one of PeerLink and Zenoh would decide.
+     */
+    fun isReplica(topic: String, origin: MessageOrigin): Boolean =
+        !topic.startsWith('$') && pullers[origin.nodeId]?.filter?.accept(topic) == true
+
+    /** A message that came through Zenoh as PeerLink would have delivered it. */
+    fun asReplica(message: BrokerMessage): BrokerMessage {
+        val origin = message.origin ?: return message
+        val source = origin.nodeId ?: return message
+        if (!isReplica(message.topicName, origin)) return message
+        return message.copy(
+            peer = PeerForward(source, message.clientId, message.username, message.time.toEpochMilli() * 1_000_000L),
+            peerSource = source,
+            userProperties = if (config.receive.markReplicas) markReplica(message.userProperties, source) else message.userProperties
+        )
     }
 
     fun recordSessionEstablished(clientId: String) {
@@ -263,6 +288,8 @@ class PeerLinkManager(
             }
         }
         t.setSource("archive", archive)
+        // Messages from PeerLink also go to the brokers behind Zenoh
+        t.setSource("bus", messageBus.federatedFilters.associateWith { InterestClass.PER_NEVER })
         t.setSource("redundancy", redundancyProvider.filters())
     }
 

@@ -1,16 +1,20 @@
 package at.rocworks.peerlink
 
 import at.rocworks.data.BrokerMessage
+import at.rocworks.data.MessageOrigin
 import at.rocworks.peerlink.core.IncludeExclude
+import at.rocworks.peerlink.core.IntList
 import at.rocworks.peerlink.core.LogConfig
 import at.rocworks.peerlink.core.PeerLog
 import at.rocworks.peerlink.wire.Record
+import at.rocworks.peerlink.wire.RecordView
 import at.rocworks.peerlink.wire.decodeRecord
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
 import java.time.Instant
+import java.util.logging.Logger
 
 class CaptureHookTest {
 
@@ -101,6 +105,18 @@ class CaptureHookTest {
     }
 
     @Test
+    fun `the log contains the exact time of a message`() {
+        val time = Instant.ofEpochSecond(1_700_000_000, 123_456_789)
+        hook.capture(BrokerMessage(
+            topicName = "sensors/temp", payload = "1".toByteArray(), qosLevel = 1, isRetain = false, clientId = "c", time = time
+        ))
+        val frames = mutableListOf<ByteArray>()
+        log.readFor(0, 1, 10, 0, frames)
+        val record = RecordView().also { decodeRecord(frames.single(), it) }
+        assertEquals(time, Instant.ofEpochSecond(0, record.publishWallNs))
+    }
+
+    @Test
     fun testEchoSuppression() {
         val topic = "sensors/temp"
         val payload = "25.0".toByteArray()
@@ -133,5 +149,23 @@ class CaptureHookTest {
         hook.capture(msg)
         assertEquals(0, log.getLEO() - log.bounds().first)
         assertEquals(1, hook.skipPeer.sum())
+    }
+
+    @Test
+    fun `a message that came through Zenoh is not kept for its publisher`() {
+        fun capture(source: String, isRetain: Boolean) = hook.capture(BrokerMessage(
+            topicName = "sensors/temp", payload = "1".toByteArray(), qosLevel = 1, isRetain = isRetain, clientId = "c",
+            origin = MessageOrigin(source, 1)
+        ))
+        log = PeerLog(LogConfig(consumers = listOf("consumer-1", "consumer-2"), masked = true))
+        hook = CaptureHook(log, IncludeExclude.create(emptyList(), emptyList()))
+        hook.active.set(true)
+        hook.interest = InterestTable(listOf("consumer-1", "consumer-2").map { InterestTable.Consumer(it, false) }, true, 10, 1024, Logger.getLogger("test"))
+
+        listOf("consumer-1", "/zenoh/other", "consumer-2/5f").forEach { source -> listOf(true, false).forEach { capture(source, it) } }
+        fun read(consumer: Int) = mutableListOf<ByteArray>().also { log.readSparse(consumer, 1, 100, 1_000_000, it, IntList()) }
+            .map { frame -> RecordView().also { decodeRecord(frame, it) }.origin()!!.source }
+        assertEquals(listOf("/zenoh/other", "/zenoh/other", "consumer-2/5f", "consumer-2/5f"), read(0))
+        assertEquals(listOf("consumer-1", "consumer-1", "/zenoh/other", "/zenoh/other"), read(1))
     }
 }

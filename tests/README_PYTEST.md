@@ -41,7 +41,8 @@ The Zenoh federation tests start two brokers of their own from `broker/target`, 
 ./run.sh pytest_tests/mqtt3/test_zenoh_federation.py
 ```
 
-Set `ZENOH_BROKER_A_PORT` and `ZENOH_BROKER_B_PORT` to test two running brokers instead.
+Set `ZENOH_BROKER_A_PORT` and `ZENOH_BROKER_B_PORT` to test two running brokers instead. Both need the filter
+`test/zenoh-denied/#` in `Zenoh.Deny`. The test with native queries is then skipped.
 
 ### Skip test groups
 

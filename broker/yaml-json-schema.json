@@ -128,7 +128,7 @@
         "User": {
           "type": "string",
           "title": "User",
-          "description": "User name for routers and peers that require one. Set together with Password"
+          "description": "User name for routers and peers that require one. Set together with Password. To accept connections, a peer also needs a file with all users in Config.transport.auth.usrpwd.dictionary_file"
         },
         "Password": {
           "type": "string",
@@ -189,8 +189,8 @@
           "title": "Publishing",
           "description": "How messages are sent to a congested Zenoh network",
           "properties": {
-            "CongestionControl": { "type": "string", "title": "Congestion Control", "enum": ["QOS", "DROP", "BLOCK"], "default": "QOS", "description": "DROP: Zenoh discards messages if a link is congested. BLOCK: the sender waits. QOS: DROP for QoS 0 and BLOCK for QoS 1 and 2" },
-            "MaxQueued": { "type": "integer", "title": "Max Queued", "minimum": 1, "default": 100000, "description": "Maximum number of messages that wait for the sender. Further ones are dropped. QoS 0 messages use at most half of it" },
+            "CongestionControl": { "type": "string", "title": "Congestion Control", "enum": ["QOS", "DROP", "BLOCK"], "default": "QOS", "description": "DROP: Zenoh discards messages if a link is congested. BLOCK: the sender waits. QOS: DROP for QoS 0 and BLOCK for QoS 1 and 2, but if the queue is full, slow nodes can lose these too" },
+            "MaxQueued": { "type": "integer", "title": "Max Queued", "minimum": 1, "default": 100000, "description": "Maximum number of messages that wait for a slow or interrupted connection. Further ones are dropped. QoS 0 messages use at most half of it" },
             "MaxQueuedMb": { "type": "integer", "title": "Max Queued MB", "minimum": 1, "default": 64, "description": "Maximum size of the waiting messages in MB. QoS 0 messages use at most half of it" }
           },
           "additionalProperties": false

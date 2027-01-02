@@ -1202,6 +1202,10 @@ MORE INFO:
         }.onSuccess { (sessionStore, queueStore) ->
             // Message bus
             val (messageBus, messageBusReady) = getMessageBus(vertx)
+            Runtime.getRuntime().addShutdownHook(Thread {
+                // PeerLink first, because the bus also gets messages from it
+                try { singleton?.peerLinkManager?.stop() } finally { messageBus.close() }
+            })
 
             // Retained messages
             val (retainedStore, retainedReady) = getMessageStore(vertx, "RetainedMessages", retainedStoreType)
@@ -1294,10 +1298,6 @@ MORE INFO:
                             )
                             singleton?.peerLinkManager = plManager
                             plManager.start()
-
-                            Runtime.getRuntime().addShutdownHook(Thread {
-                                plManager.stop()
-                            })
                         }
                     } catch (e: Throwable) {
                         // Throwable, not Exception: an Error here would otherwise be swallowed by the

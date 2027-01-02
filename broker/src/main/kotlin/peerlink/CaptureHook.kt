@@ -233,6 +233,15 @@ class CaptureHook(
             }
             table.matched.increment()
         }
+        // The broker that published the message does not need it back
+        val publisher = message.origin?.nodeId?.let { log?.consumerIndex(it) } ?: -1
+        if (publisher in 0..63) {
+            mask = mask and (1L shl publisher).inv()
+            if (mask == 0L) {
+                skipPeer.increment()
+                return
+            }
+        }
 
         val inline = message.clientId.isEmpty() || message.clientId == "inline"
         val kind = when {
@@ -264,7 +273,7 @@ class CaptureHook(
 
         val rec = Record(
             flags = flags,
-            publishWallNs = message.stamp ?: (message.time.toEpochMilli() * 1_000_000L),
+            publishWallNs = message.time.epochSecond * 1_000_000_000L + message.time.nano,
             captureMonoMs = log?.monoMs(System.nanoTime()) ?: 0L,
             expirySec = expiry,
             payloadFormat = (message.payloadFormatIndicator ?: 0).toByte(),
@@ -275,7 +284,8 @@ class CaptureHook(
             responseTopic = message.responseTopic ?: "",
             correlationData = message.correlationData ?: ByteArray(0),
             user = userProps,
-            payload = message.payload
+            payload = message.payload,
+            origin = message.origin
         )
         if (message.payloadFormatIndicator != null) {
             rec.flags = rec.flags or FlagPayloadFormat
@@ -297,15 +307,5 @@ class CaptureHook(
         val buf = ByteArray(size)
         encodeRecord(buf, rec)
         if (table != null) log?.appendMask(buf, kind, mask) else log?.append(buf, kind)
-    }
-
-    fun recapture(message: BrokerMessage, nowSec: Long): Boolean {
-        if (log == null || !active.get() || message.payload.isEmpty()) {
-            return false
-        }
-        val before = log.getLEO()
-        val copy = message.copy(isRetain = true, isDup = false)
-        capture(copy, false)
-        return log.getLEO() != before
     }
 }

@@ -30,5 +30,4 @@ class TestMessageBus : IMessageBus {
     override fun subscribeToMessageBus(callback: (BrokerMessage) -> Unit): Future<Void> = Future.succeededFuture()
     override fun publishMessageToBus(message: BrokerMessage, onSent: () -> Unit) {}
     override val isExternalTransport: Boolean = false
-    override fun rememberMessageUuid(messageUuid: String): Boolean = true
 }

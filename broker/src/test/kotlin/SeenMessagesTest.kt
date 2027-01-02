@@ -7,7 +7,7 @@ import org.junit.Test
 
 class SeenMessagesTest {
     private var now = 0L
-    private fun seen(maxSize: Int = 10) = SeenMessages(maxSize, ttlMs = 100) { now }
+    private fun seen(maxSize: Int = 10) = SeenMessages<String>(maxSize, ttlMs = 100) { now }
 
     @Test
     fun `an id is a duplicate until its ttl has passed`() {
@@ -18,7 +18,9 @@ class SeenMessagesTest {
         now = 100
         // A duplicate does not extend the time
         assertFalse(seen.add("a"))
+        assertTrue("a" in seen)
         now = 101
+        assertFalse("a" in seen)
         assertTrue(seen.add("a"))
         assertFalse(seen.add("b"))
         now = 161

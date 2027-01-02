@@ -6,6 +6,7 @@ import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ObjectStreamClass
 import java.time.Instant
 import java.util.logging.Logger
 
@@ -14,6 +15,11 @@ class MessageQueueDiskTest {
     val tempFolder = TemporaryFolder()
 
     private val logger = Logger.getLogger(MessageQueueDiskTest::class.java.name)
+
+    @Test
+    fun `messages in disk queues of earlier versions stay readable`() {
+        assertEquals(-1850992759868744140L, ObjectStreamClass.lookup(BrokerMessage::class.java).serialVersionUID)
+    }
 
     @Test
     fun testQueueWraparoundAndRead() {

@@ -163,7 +163,7 @@ New package `at.rocworks.peerlink` (`K/peerlink/`), one file per Go counterpart,
 | `wire/Records.kt` | `wire/record.go` | Record encode/decode, TLVs, tombstones, decode checks |
 | `wire/Mac.kt` | `wire/mac.go` | `lp()`, HMAC-SHA256, constant-time compare |
 | `PeerLog.kt` | `log.go` | Chunked in-memory log (1024 slots of `ByteArray` frames), epoch, offsets, commits, eviction, loss accounting, drain/seal, waiters, `capacitySeconds` |
-| `CaptureHook.kt` | `hook.go` | Capture chain (spec §4.1), filter trie, echo table, recapture |
+| `CaptureHook.kt` | `hook.go` | Capture chain (spec §4.1), filter trie, echo table. The re-capture after a superseded will is `SessionHandler.resendRetained` |
 | `PeerServer.kt` | `server.go` | Vert.x `NetServer`, sniffing, admission, handshake, sessions, takeover, duplicate detection, snapshot serving, status HTTP |
 | `Puller.kt` | `puller.go` | Consumer state machine, backoff, snapshot phase, streaming |
 | `Injector.kt` | `inject.go` | Validation and drop reasons, pacing, packet construction, apply, pending retained map |
@@ -243,20 +243,21 @@ Example: main-1 pulls `plant/#` from edge-a, and its Zenoh config has `Allow: ["
 **Loop guard (internal, no config).** A message crosses **at most one PeerLink hop**, however many Zenoh hops it makes. Without this, edge-a → main-1 → Zenoh → main-2 → edge-a would deliver edge-a's own message back to it, if main-2 is also linked to edge-a.
 
 - `ZenohMessageEnvelope` gets an optional trailing field with the PeerLink source NodeId of a replica. Old Zenoh peers ignore it.
-- On receipt, `MessageBusZenoh` restores it as `BrokerMessage.peerSource`. The PeerLink tap skips messages with `peerSource` set. Only the capture decision changes: the receiver gates of 6.2 do not apply, because the message arrived through Zenoh and is handled as Zenoh messages are today.
-- Zenoh's own loop prevention (origin broker id = `NodeName`, uuid dedup cache) is unchanged.
+- On receipt, `MessageBusZenoh` restores it as `BrokerMessage.peerSource`. The PeerLink tap skips messages with `peerSource` set. The receiver gates of 6.2 apply only if this broker also pulls from the publisher.
+- Zenoh's own loop prevention uses the random id of a broker run (`instance` in the envelope), because `NodeName` can be used twice by mistake.
 - Split horizon between PeerLink links stays as on the edge: a replica is never captured into the PeerLink log again.
 
-**Double paths (handled by uuid dedup).** A replica's `messageUuid` is derived from `(sourceNodeId, epoch, offset)` (6.1). Every broker that pulls the same record from edge-a therefore produces the **same** uuid. This covers two cases:
+**Double paths (handled by message ids, `K/bus/MessageCopies.kt`).** A Core broker with Zenoh gives every message an origin: its NodeId and an increasing number. Zenoh carries it in the envelope (`source`, `number`) and PeerLink in the record property `0x60`, which the edge and older versions skip. A record without it gets `(sourceNodeId/epoch, offset)`, so every broker that pulls it derives the **same** origin. The first copy is applied:
 
-- **edge-a linked to main-1 and main-2, both in one federation.** Both publish the replica to Zenoh. Zenoh's dedup cache (`MessageBusZenoh.kt:142`, `remember(messageUuid)`) drops the second copy on every other broker.
-- **main-2 gets the record directly from edge-a and through Zenoh from main-1.** The injector registers the uuid of every applied replica in the Zenoh dedup cache, so the later Zenoh copy is dropped. If the Zenoh copy comes first, the injector finds the uuid already in the cache and skips the replica, counted as `zenohDupSkipped` (Kotlin-only status field, added next to the edge fields).
+- **edge-a linked to main-1 and main-2, both in one federation.** Both publish the replica to Zenoh, and every other broker skips the second copy.
+- **main-2 gets the record directly from edge-a and through Zenoh from main-1.** The slower copy is skipped. If that is the replica, it is counted as `zenohDupSkipped` (Kotlin-only status field, added next to the edge fields).
+- **Two Core brokers linked by both.** As above. The publisher does not get its own message back.
 
-**Two Core brokers linked by both.** The uuid above is unknown to the source, and a broker also captures messages that it receives through Zenoh, so a direct double link needs an id that survives both paths. A Core broker with an external bus gives every message a stamp: its time in ms plus a sequence number in the sub-ms digits. It is sent as `publishWallNs` in the PeerLink record and as `stamp` in the Zenoh envelope, and the dedup cache uses `(topic, clientId, stamp)` instead of the uuid (`K/bus/MessageStamp.kt`). Stamps are only used from sources that announce the broker type of Core; for Edge records the uuid remains.
+Every copy is still captured and forwarded, because the brokers behind the other link may get no other one. Only while more than a quarter of the Zenoh send queue is used, a known copy is not forwarded to Zenoh, so that the backlog of an outage does not push out new messages. The receiver gates of 6.2 depend on the publisher and not on the faster link. If an older message arrives after a newer one, which happens when one link catches up after an outage, it is applied, and the next copy of the newest message is applied again.
 
 This dedup is limited by the cache window (`Zenoh.Deduplication.TtlSeconds`, default 300 s, and `CacheSize`). Docs: prefer linking each edge to one broker of a federation.
 
-**Retained snapshot.** The FILL snapshot serves the local retained store, which also contains values received through Zenoh. That is consistent with the rule above: they are broker data and are filtered by `Capture.Include/Exclude` like the live stream.
+**Retained snapshot.** The FILL snapshot serves the local retained store, which also contains values received through Zenoh. That is consistent with the rule above: they are broker data and are filtered by `Capture.Include/Exclude` like the live stream. The puller does not forward the snapshot to Zenoh, because the brokers behind it can already have newer values.
 
 **Status and metrics.** `messageBusIn/Out` sum both transports (6.2). The PeerLink status JSON is per link. Zenoh keeps its own logging.
 

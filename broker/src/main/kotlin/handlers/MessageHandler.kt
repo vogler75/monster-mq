@@ -343,8 +343,8 @@ class MessageHandler(
     fun saveMessage(message: BrokerMessage): Future<Void> {
         if (message.isRetain) {
             queuedRetainedTopics.computeIfAbsent(message.topicName) { java.util.concurrent.atomic.AtomicInteger(0) }.incrementAndGet()
-            if (message.peer != null) {
-                // PeerLink replica: apply backpressure by blocking put
+            if (message.peer != null || message.peerSource != null) {
+                // Came through PeerLink: apply backpressure by blocking put
                 retainedQueueStore.put(message)
             } else {
                 try {

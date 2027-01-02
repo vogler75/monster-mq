@@ -8,7 +8,7 @@ import at.rocworks.Monster
 import at.rocworks.MqttClient
 import at.rocworks.Utils
 import at.rocworks.bus.IMessageBus
-import at.rocworks.bus.MessageStamp
+import at.rocworks.bus.MessageCopies
 import at.rocworks.extensions.Oa4jBridge
 import at.rocworks.cluster.DataReplicator
 import at.rocworks.cluster.SetMapReplicator
@@ -35,6 +35,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.concurrent.withLock
 
 open class SessionHandler(
     private val sessionStore: ISessionStoreAsync,
@@ -574,16 +575,6 @@ open class SessionHandler(
             }
         }
 
-        // Only subscribe to message bus if it's Kafka (external source)
-        // Internal Vert.x message bus broadcast is no longer used - we use targeted messaging
-        val f0 = if (messageBus.isExternalTransport) {
-            logger.fine("Subscribing to external message bus [${messageBus.javaClass.simpleName}] [${Utils.getCurrentFunctionName()}]")
-            messageBus.subscribeToMessageBus(::receiveFromExternalBus)
-        } else {
-            logger.fine("Skipping internal message bus subscription - using targeted messaging only [${Utils.getCurrentFunctionName()}]")
-            Future.succeededFuture()
-        }
-
         vertx.eventBus().consumer<String>(EventBusAddresses.Node.releaseClient(Monster.getClusterNodeId(vertx))) { message ->
             releaseClient(message.body()).onComplete { message.reply(it.succeeded()) }
         }
@@ -752,12 +743,28 @@ open class SessionHandler(
             }
         }
 
-        Future.all(f0, f1, f2).onComplete {
-            if (it.succeeded()) {
-                logger.fine("Session handler ready [${Utils.getCurrentFunctionName()}]")
-                startPromise.complete()
-            } else {
-                startPromise.fail(it.cause())
+        // Only subscribe to message bus if it's Kafka or Zenoh (external source)
+        // Internal Vert.x message bus broadcast is no longer used - we use targeted messaging
+        fun subscribeToExternalBus(): Future<Void> = if (messageBus.isExternalTransport) {
+            logger.fine("Subscribing to external message bus [${messageBus.javaClass.simpleName}] [${Utils.getCurrentFunctionName()}]")
+            messageBus.subscribeToMessageBus(::receiveFromExternalBus)
+        } else {
+            logger.fine("Skipping internal message bus subscription - using targeted messaging only [${Utils.getCurrentFunctionName()}]")
+            Future.succeededFuture()
+        }
+
+        Future.all(f1, f2).onComplete { loaded ->
+            context.runOnContext {
+                // Not earlier: the persistent sessions would miss a message that arrives before they are loaded
+                val ready = if (loaded.succeeded()) subscribeToExternalBus() else Future.failedFuture(loaded.cause())
+                ready.onComplete {
+                    if (it.succeeded()) {
+                        logger.fine("Session handler ready [${Utils.getCurrentFunctionName()}]")
+                        startPromise.complete()
+                    } else {
+                        startPromise.fail(it.cause())
+                    }
+                }
             }
         }
     }
@@ -2042,47 +2049,94 @@ open class SessionHandler(
 
     //----------------------------------------------------------------------------------------------------
 
-    fun publishMessage(message: BrokerMessage) = publishMessage(message, forwardToExternalBus = true)
+    /** Publishes a new message on this broker and on the links to other brokers, or only on this broker if it comes from PeerLink. */
+    fun publishMessage(original: BrokerMessage) {
+        val resolved = VirtualTopicTreeManager.canonical(original) ?: return
+        if (isFromPeerLink(resolved)) {
+            messageBusIn.incrementAndGet()
+            applyMessage(resolved)
+        } else if (messageBus.copies == null) {
+            peerLinkManager?.capture(resolved)
+            applyMessage(resolved)
+            publishToExternalBus(resolved)
+        } else {
+            applyMessage(publishToLinks(resolved))
+        }
+    }
+
+    /** Both links need the messages of a topic in the order of their numbers, so only one message at a time gets one. */
+    private fun publishToLinks(original: BrokerMessage): BrokerMessage =
+        publishLocks[Math.floorMod(original.topicName.hashCode(), publishLocks.size)].withLock {
+            withOrigin(original).also { message ->
+                peerLinkManager?.capture(message)
+                publishToExternalBus(message)
+            }
+        }
+
+    /**
+     * Publishes the retained message of a topic again. The other brokers have replaced it with the last will of a client
+     * that is connected to this broker now. Returns false if there is none.
+     */
+    fun resendRetained(topicName: String): Boolean {
+        val retained = messageHandler.getRetainedStore()[topicName]?.takeIf { it.payload.isNotEmpty() } ?: return false
+        // As a new message of this broker, because the others know this one already and would skip it
+        publishToLinks(retained.copy(
+            messageUuid = Utils.getUuid(), isRetain = true, isDup = false, isWill = false, peer = null, peerSource = null, origin = null
+        ))
+        return true
+    }
 
     fun applyRetainedOnly(message: BrokerMessage): Future<Void> {
         return messageHandler.saveMessage(message)
     }
 
-    internal fun receiveFromExternalBus(message: BrokerMessage) {
-        // A message of this broker that another one got through PeerLink and forwarded
-        if (message.peerSource != null && message.peerSource == peerLinkManager?.nodeId) return
-        messageBusIn.incrementAndGet()
-        publishMessage(message, forwardToExternalBus = false)
+    /** Sends a message to the external bus, if there is one. Messages of PeerLink do not get there on their own. */
+    fun publishToExternalBus(message: BrokerMessage) {
+        if (messageBus.isExternalTransport) messageBus.publishMessageToBus(message, countBusOut)
     }
 
-    private fun withStamp(message: BrokerMessage): BrokerMessage {
-        val stamp = MessageStamp.next(message.time)
-        // A message object can be published several times, and the links may still use it
-        return if (message.stamp == null) message.also { it.stamp = stamp } else message.copy(stamp = stamp)
-    }
-
-    private fun publishMessage(original: BrokerMessage, forwardToExternalBus: Boolean) {
-        val resolver = VirtualTopicTreeManager.resolver()
-        val resolved = if (!resolver.isEmpty && resolver.inVirtualNamespace(original.topicName)) {
-            val res = resolver.publish(original.topicName)
-            if (res.reject != null) {
-                logger.fine { "Publish to virtual topic [${original.topicName}] rejected: ${res.reject}" }
-                return
-            }
-            val canonical = res.canonical ?: original.topicName
-            if (canonical != original.topicName) original.copy(topicName = canonical) else original
-        } else original
-        // Before the capture, so that PeerLink and the external bus carry the same stamp
-        val message = if (forwardToExternalBus && messageBus.isExternalTransport && resolved.peer == null) withStamp(resolved) else resolved
-
-        if (message.peer == null && message.peerSource == null) {
+    internal fun receiveFromExternalBus(original: BrokerMessage) {
+        val message = VirtualTopicTreeManager.canonical(original) ?: return
+        // As for clients, the real topic behind a virtual one has to be allowed too
+        if (message !== original && !messageBus.isFederated(message.topicName)) return
+        // As PeerLink does it, and only for its sources: otherwise the client here can be another one with the same id
+        if (message.isWill && isConnected(message.clientId) &&
+            message.origin?.let { peerLinkManager?.isReplica(message.topicName, it) } == true) {
+            // For every copy, because a broker behind Zenoh can have got the will later than this one through PeerLink
+            if (message.isRetain) resendRetained(message.topicName)
+            return
+        }
+        if (isFromPeerLink(message)) {
+            // A message of this broker that another one got through PeerLink and forwarded
+            if (message.peerSource != null && message.peerSource == peerLinkManager?.nodeId) return
+            if (message.origin != null && message.origin?.source == ownSource) return
+        } else {
+            // Every copy goes on, not only the first one, because the PeerLink consumers of this broker may get no other
             peerLinkManager?.capture(message)
         }
-        // Messages of the external bus are already counted, even if they were PeerLink replicas on the sending broker
-        if (message.peer != null && forwardToExternalBus) {
+        fun apply(message: BrokerMessage) {
             messageBusIn.incrementAndGet()
+            applyMessage(peerLinkManager?.asReplica(message) ?: message)
         }
+        val copies = messageBus.copies
+        if (copies == null) apply(message) else copies.applyOnce(message, ::apply)
+    }
 
+    private fun isFromPeerLink(message: BrokerMessage) = message.peer != null || message.peerSource != null
+
+    /** The name of this broker in the origin of its messages, or null if they need none. */
+    private val ownSource: String?
+        get() = messageBus.copies?.let { peerLinkManager?.nodeId ?: it.source }
+
+    private val publishLocks = Array(256) { ReentrantLock() }
+
+    private fun withOrigin(message: BrokerMessage): BrokerMessage {
+        val origin = MessageCopies.newOrigin(ownSource ?: return message)
+        // A message object can be published several times, and the links may still use it
+        return if (message.origin == null) message.also { it.origin = origin } else message.copy(origin = origin)
+    }
+
+    private fun applyMessage(message: BrokerMessage) {
         // NEW: If publish bulk processing is enabled, buffer the message instead of processing immediately
         if (publishBulkProcessingEnabled) {
             try {
@@ -2112,9 +2166,6 @@ open class SessionHandler(
 
         // Still save to archive (happens for both paths)
         messageHandler.saveMessage(message)
-        if (forwardToExternalBus && messageBus.isExternalTransport) {
-            messageBus.publishMessageToBus(message, countBusOut)
-        }
     }
 
     /**

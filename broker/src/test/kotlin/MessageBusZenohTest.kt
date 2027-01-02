@@ -2,6 +2,7 @@ package at.rocworks
 
 import at.rocworks.bus.MessageBusZenoh
 import at.rocworks.bus.ZenohConnection
+import at.rocworks.bus.ZenohLinks
 import at.rocworks.bus.ZenohMessageEnvelope
 import at.rocworks.data.BrokerMessage
 import at.rocworks.handlers.ArchiveGroup
@@ -40,6 +41,7 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.time.Duration
 import java.time.Instant
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
@@ -58,6 +60,7 @@ class MessageBusZenohTest {
     private lateinit var vertx: Vertx
     private lateinit var router: Session
     private lateinit var endpoint: String
+    private val closeables = mutableListOf<AutoCloseable>()
 
     private class Bridge(val bus: MessageBusZenoh, private val all: List<BrokerMessage>) {
         val received: List<BrokerMessage> get() = all.filterNot { it.topicName.endsWith(PROBE) }
@@ -102,6 +105,7 @@ class MessageBusZenohTest {
         // Undeploys the bridges, which closes their sessions
         vertx.close().toCompletionStage().toCompletableFuture().get(20, TimeUnit.SECONDS)
         router.close()
+        closeables.forEach { it.close() }
     }
 
     /** Starts a bridge and waits until a put to [probeKey], which must match its last Allow filter, arrives. */
@@ -289,6 +293,32 @@ class MessageBusZenohTest {
     }
 
     @Test
+    fun `filters for topics below a first-level wildcard and for an empty level receive them`() {
+        val system = startBridge("a", "r/%24a/$PROBE", allow = listOf("+/+", "b/#", "\$a/+"))
+        val root = startBridge("b", "data/$PROBE", remotePrefix = "data", localPrefix = "data", allow = listOf("data/", "data/$PROBE"))
+
+        put("r/%24a/x", "v")
+        put("data/%00", "v")
+
+        await("the topic starting with $") { system.topics == listOf("\$a/x") }
+        await("the topic with an empty level") { root.topics == listOf("data/") }
+    }
+
+    @Test
+    fun `a topic that is too long for Zenoh is dropped with a warning`() {
+        val receiver = startBridge("b", "r/$PROBE")
+        val sender = startBridge("a", null)
+        captureWarnings { warnings ->
+            // Each $ needs three characters in the key. Without the check, Zenoh aborts the process
+            listOf("x".repeat(65_533), "x".repeat(65_534), "x" + "$".repeat(22_000), "end").forEach { sender.bus.publishMessageToBus(message(it)) }
+            await("the last topic") { "end" in receiver.topics }
+            assertEquals(listOf(65_533, 3), receiver.topics.map { it.length })
+            assertEquals(1, warnings.count { it.contains("is longer than 65,535 bytes") })
+            assertTrue(warnings.toString(), warnings.all { it.length < 300 })
+        }
+    }
+
+    @Test
     fun `native keys that look encoded do not break the bridge`() {
         val bridge = startBridge("a", "r/$PROBE")
         val keys = listOf("50%", "%zz/%", "%F0%80%80%80", "a%00b", "end")
@@ -349,20 +379,6 @@ class MessageBusZenohTest {
         handler.saveMessage(delete)
         await("the removal of the retained message") { retainedStore["plant/x"] == null }
         assertNull(lastValueStore["plant/x"])
-    }
-
-    @Test
-    fun `remembering a message takes the same time with a full cache`() {
-        val bus = MessageBusZenoh("a", JsonObject().put("RemotePrefix", "r"))
-        repeat(100_000) { bus.rememberMessageUuid("old-$it") }
-
-        val start = System.nanoTime()
-        repeat(20_000) { assertTrue(bus.rememberMessageUuid("new-$it")) }
-        val ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
-
-        // Milliseconds are normal; a scan of the cache for every message needs several seconds
-        assertTrue("20,000 messages took $ms ms", ms < 1_000)
-        assertFalse(bus.rememberMessageUuid("new-0"))
     }
 
     @Test
@@ -506,6 +522,28 @@ class MessageBusZenohTest {
     }
 
     @Test
+    fun `messages wait until the broker has loaded its sessions`() {
+        val config = JsonObject().put("Mode", "client").put("Connect", JsonArray().add(endpoint)).put("RemotePrefix", "r")
+        val (bus, stopped) = List(2) { MessageBusZenoh("b$it", config).let { bus -> bus to deploy(bus) } }
+        // Until the router knows both subscriptions
+        Thread.sleep(500)
+        val payloads = (1..100).map { "$it" }
+        payloads.forEach { put("r/x", it) }
+        Thread.sleep(200)
+
+        val received = CopyOnWriteArrayList<String>()
+        bus.first.subscribeToMessageBus { received.add(String(it.payload)) }
+        await("the messages") { received.size == payloads.size }
+        assertEquals(payloads, received)
+
+        // They must not delay the stop
+        val start = System.nanoTime()
+        undeploy(stopped.second)
+        val ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+        assertTrue("$ms ms", ms < 1_500)
+    }
+
+    @Test
     fun `queries above the limits are rejected with an error`() {
         val store = BlockedStore(store("x"))
         startBridge("a", "r/$PROBE", stores = listOf(store), queries = JsonObject().put("MaxConcurrent", 1).put("MaxQueued", 1))
@@ -565,6 +603,32 @@ class MessageBusZenohTest {
     }
 
     @Test
+    fun `queries with many wildcards do not block the workers`() {
+        val stored = store("a".repeat(60), List(60) { "a" }.joinToString("/"), "x")
+        startBridge("a", "r/$PROBE", stores = listOf(stored), queries = JsonObject().put("MaxConcurrent", 1))
+
+        // KeyExpr.intersects needs minutes to years for these topics
+        listOf("r/" + "$*a".repeat(30) + "b", "r/" + "**/a/".repeat(4) + "b").forEach { key ->
+            val answer = query(key)
+            assertEquals(key, listOf(0, 0), listOf(answer.samples.size, answer.errors.size))
+        }
+        assertEquals(listOf("a".repeat(60)), query("r/" + "$*a".repeat(30)).topics)
+        listOf("r/" + "**/a/".repeat(5) + "b", "r/**/" + "$*a".repeat(30) + "b", "r/" + "*/".repeat(20_000) + "b").forEach { key ->
+            assertEquals(listOf("The query has too many wildcards"), query(key).errors.map { JsonObject(it).getString("error") })
+        }
+        // Without wildcards only the length is limited
+        assertEquals(emptyList<String>(), query("r/" + "a/".repeat(32_000) + "b").run { topics + errors })
+        assertEquals(listOf("x"), query("r/x").topics)
+    }
+
+    @Test
+    fun `stored topics that have no key do not break a query`() {
+        // GraphQL accepts half of a character as a JSON escape
+        startBridge("a", "r/$PROBE", stores = listOf(store("a/\uD83D", "a/x", "b".repeat(70_000))))
+        assertEquals(listOf("a/x"), query("r/**").topics)
+    }
+
+    @Test
     fun `query limits must be positive`() {
         listOf("MaxConcurrent", "MaxQueued", "MaxResults").forEach { name ->
             val config = JsonObject().put("Queries", JsonObject().put(name, 0))
@@ -587,6 +651,15 @@ class MessageBusZenohTest {
             second.bus.publishMessageToBus(message("second"))
             await("the message") { first.topics == listOf("second") }
             assertEquals(2, warnings.count { it.contains("uses the NodeName [same]") })
+
+            // The sender chooses the id of its run, so the warning must not depend on it
+            repeat(100) { run ->
+                router.put(KeyExpr.tryFrom("r/$run"), ZBytes.from("v"), PutOptions().apply {
+                    attachment = ZBytes.from(ZenohMessageEnvelope.encode("same", "run $run", message("$run")))
+                })
+            }
+            await("the messages") { "99" in first.topics && "99" in second.topics }
+            assertEquals(2, warnings.size)
         }
     }
 
@@ -668,6 +741,21 @@ class MessageBusZenohTest {
     }
 
     @Test
+    fun `a node that does not answer does not delay the stop`() {
+        ServerSocket(0, 10, InetAddress.getLoopbackAddress()).use { silent ->
+            val bridge = startBridge("a", null, extra = JsonObject().put("Mode", "peer")
+                .put("Connect", JsonArray().add("tcp/127.0.0.1:${silent.localPort}"))
+                .put("Config", JsonObject().put("scouting", JsonObject().put("multicast", JsonObject().put("enabled", false)))))
+            silent.accept().use {
+                val start = System.nanoTime()
+                bridge.undeploy()
+                val ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+                assertTrue("The stop took $ms ms", ms < 6_000)
+            }
+        }
+    }
+
+    @Test
     fun `a session that opens while the broker stops is closed`() {
         val opening = CountDownLatch(1)
         val stopped = CountDownLatch(1)
@@ -677,7 +765,7 @@ class MessageBusZenohTest {
             // As the native code does, this ignores an interrupt
             while (stopped.count > 0) try { stopped.await() } catch (_: InterruptedException) { }
             Zenoh.open(Config.fromJson("""{"mode": "client", "connect": {"endpoints": ["$endpoint"]}}""")).also { opened = it }
-        }, setUp = { throw AssertionError("The session must not be used") }, reason = { it.toString() }, Logger.getAnonymousLogger())
+        }, setUp = { throw AssertionError("The session must not be used") }, reason = { it.toString() }, ZenohLinks(isClient = true), Logger.getAnonymousLogger())
         val start = connection.start()
         assertTrue(opening.await(5, TimeUnit.SECONDS))
         connection.close()
@@ -692,8 +780,13 @@ class MessageBusZenohTest {
     fun `an unreachable router stops the start only with RequireConnection`() {
         router.close()
         val config = JsonObject().put("Mode", "client").put("Connect", JsonArray().add(endpoint)).put("RequireConnection", true)
-        assertThrows(ExecutionException::class.java) { deploy(MessageBusZenoh("a", config)) }
-        await("the end of the attempts") { Thread.getAllStackTraces().keys.none { it.name == "zenoh-connection" } }
+        captureWarnings { warnings ->
+            val error = assertThrows(ExecutionException::class.java) { deploy(MessageBusZenoh("a", config)) }
+            assertTrue(error.toString(), error.message!!.contains("Unable to start Zenoh federation"))
+            await("the end of the attempts") { Thread.getAllStackTraces().keys.none { it.name == "zenoh-connection" } }
+            // There is no further attempt, so nothing may announce one
+            assertEquals(emptyList<String>(), warnings)
+        }
         router = openRouterAt(endpoint)
     }
 
@@ -704,6 +797,18 @@ class MessageBusZenohTest {
                 assertThrows("$mode $invalid", Exception::class.java) {
                     deploy(MessageBusZenoh("a", JsonObject().put("Mode", mode).put("Connect", JsonArray().add(invalid))))
                 }
+            }
+        }
+    }
+
+    @Test
+    fun `an invalid filter in Allow or Deny stops the broker`() {
+        listOf("Allow", "Deny").forEach { setting ->
+            listOf("plant/secret#", "plant/#/pin", "plant/sec+", "", null).forEach { filter ->
+                val error = assertThrows("$setting $filter", IllegalArgumentException::class.java) {
+                    MessageBusZenoh("a", JsonObject().put(setting, JsonArray().add("a/#").add(filter)))
+                }
+                assertTrue(error.message, error.message!!.startsWith("Zenoh.$setting: "))
             }
         }
     }
@@ -729,6 +834,38 @@ class MessageBusZenohTest {
     }
 
     @Test
+    fun `a peer with user and password accepts others only with a dictionary file`() {
+        router.close()
+        val users = File.createTempFile("zenoh-users", ".txt").apply { deleteOnExit(); writeText("other:o-pw\n") }
+        val offline = JsonObject().put("multicast", JsonObject().put("enabled", false))
+        fun startPeer(login: JsonObject) = startBridge("a", null, extra = JsonObject().put("Mode", "peer").put("Connect", JsonArray())
+            .put("User", "broker").put("Password", "b-pw")
+            .put("Config", JsonObject().put("scouting", offline).put("listen", JsonObject().put("endpoints", JsonArray().add(endpoint)))
+                .put("transport", JsonObject().put("auth", JsonObject().put("usrpwd", login)))))
+        fun connect() = Zenoh.open(Config.fromJson("""{"mode": "peer", "scouting": {"multicast": {"enabled": false}}, "listen": {"endpoints": []},
+            "connect": {"endpoints": ["$endpoint"]}, "transport": {"auth": {"usrpwd": {"user": "other", "password": "o-pw"}}}}"""))
+
+        captureWarnings { warnings ->
+            val bridge = startPeer(JsonObject())
+            assertTrue(warnings.toString(), warnings.single().contains("other nodes cannot connect to this peer"))
+            router = connect()
+            Thread.sleep(1_500)
+            assertEquals(0, router.info().peersZid().size)
+            router.close()
+            bridge.undeploy()
+        }
+        captureWarnings { warnings ->
+            val bridge = startPeer(JsonObject().put("dictionary_file", users.path))
+            router = connect()
+            await("the connection of the other peer") {
+                put("r/x", "v")
+                "x" in bridge.topics
+            }
+            assertEquals(emptyList<String>(), warnings)
+        }
+    }
+
+    @Test
     fun `native settings let a peer listen on a fixed address`() {
         router.close()
         val offline = JsonObject().put("multicast", JsonObject().put("enabled", false))
@@ -746,13 +883,23 @@ class MessageBusZenohTest {
 
     @Test
     fun `a burst of QoS 1 messages arrives completely and in order`() {
-        val sender = startBridge("a", null)
-        val receiver = startBridge("b", "r/$PROBE")
-        val payload = ByteArray(4_096)
+        // Not through the router: Zenoh shares its threads between all sessions of a process, so a router that waits
+        // for a receiver in the same process can keep it from reading
+        router.close()
+        val sender = startBridge("a", null, extra = JsonObject().put("Mode", "peer").put("Connect", JsonArray()).put("Config", JsonObject()
+            .put("scouting", JsonObject().put("multicast", JsonObject().put("enabled", false)))
+            .put("listen", JsonObject().put("endpoints", JsonArray().add(endpoint)))))
+        // Slower than the sender, so that the messages have to wait
+        val link = linkTo(endpoint, bytesPerSecond = 20_000_000)
+        val receiver = startBridge("b", null, extra = JsonObject().put("Connect", JsonArray().add("tcp/127.0.0.1:${link.port}")))
+        await("the connection") {
+            sender.bus.publish(listOf("probe"))
+            receiver.topics.isNotEmpty()
+        }
         val topics = (1..10_000).map { "burst/$it" }
-        topics.forEach { sender.bus.publishMessageToBus(BrokerMessage(topicName = it, payload = payload, qosLevel = 1, isRetain = false, clientId = "test")) }
-        await("the last message") { receiver.topics.lastOrNull() == topics.last() }
-        val received = receiver.topics
+        sender.bus.publish(topics, 4_096)
+        await("the last message") { receiver.topics.last() == topics.last() }
+        val received = receiver.topics.filter { it != "probe" }
         assertEquals("first missing: ${(topics - received.toSet()).take(3)}", topics.size, received.size)
         assertTrue("The order has changed", topics == received)
     }
@@ -762,6 +909,9 @@ class MessageBusZenohTest {
         val release = CountDownLatch(1)
         router.declareSubscriber(KeyExpr.tryFrom("r/**"), Callback<Sample> { release.await(20, TimeUnit.SECONDS) })
         val sender = startBridge("a", null)
+        val sent = AtomicInteger()
+        sender.bus.publish(listOf("first"), sent = sent)
+        await("the connection") { sent.get() == 1 }
         val payload = ByteArray(65_536)
         var maxMs = 0L
         captureWarnings { warnings ->
@@ -774,6 +924,191 @@ class MessageBusZenohTest {
         }
         release.countDown()
         assertTrue("A call took $maxMs ms", maxMs < 1_000)
+    }
+
+    private fun MessageBusZenoh.publish(topics: List<String>, size: Int = 1, sent: AtomicInteger = AtomicInteger()) = topics.forEach {
+        publishMessageToBus(BrokerMessage(topicName = it, payload = ByteArray(size), qosLevel = 1, isRetain = false, clientId = "test")) { sent.incrementAndGet() }
+    }
+
+    /** The topics of the messages that arrive at a session. */
+    private fun topicsAt(session: Session): List<String> = CopyOnWriteArrayList<String>().also { topics ->
+        session.declareSubscriber(KeyExpr.tryFrom("r/x/**"), Callback<Sample> { topics.add(it.keyExpr.toString().removePrefix("r/")) })
+    }
+
+    private fun linkTo(endpoint: String, bytesPerSecond: Long = Long.MAX_VALUE) =
+        TcpLink(endpoint.substringAfterLast(':').toInt(), bytesPerSecond).also(closeables::add)
+
+    @Test
+    fun `messages wait while the only link is interrupted`() {
+        val link = linkTo(endpoint)
+        val received = topicsAt(router)
+        val bridge = startBridge("a", "r/$PROBE", extra = JsonObject().put("Connect", JsonArray().add("tcp/127.0.0.1:${link.port}")))
+        link.interrupt()
+        Thread.sleep(200)
+        val topics = (1..1_000).map { "x/$it" }
+        val sent = AtomicInteger()
+        bridge.bus.publish(topics, sent = sent)
+        Thread.sleep(500)
+        assertEquals(0, sent.get())
+
+        link.restore()
+        await("the messages") { sent.get() == topics.size && received.size >= topics.size }
+        assertEquals(topics, received)
+    }
+
+    @Test
+    fun `messages wait for a node that comes back later than the sender`() {
+        val links = List(2) { linkTo(endpoint) }
+        val retry = JsonObject("""{"connect": {"retry": {"period_init_ms": 100, "period_max_ms": 100}}}""")
+        val (sender, receiver) = links.mapIndexed { index, link ->
+            startBridge("$index", "r/$PROBE", extra = JsonObject().put("Connect", JsonArray().add("tcp/127.0.0.1:${link.port}")).put("Config", retry))
+        }
+        links.forEach { it.interrupt() }
+        Thread.sleep(200)
+        val topics = (1..500).map { "x/$it" }
+        sender.bus.publish(topics)
+        links.forEach { it.restore(); Thread.sleep(700) }
+        await("the last message") { receiver.topics.lastOrNull() == topics.last() }
+        assertEquals(topics, receiver.topics)
+    }
+
+    @Test
+    fun `messages wait while the only link stalls`() {
+        val link = linkTo(endpoint)
+        val received = topicsAt(router)
+        // Zenoh gives up a message after 0.3 seconds and closes the link. Until then, it takes all others without sending them
+        val impatient = JsonObject("""{"transport": {"link": {"tx": {"queue": {"congestion_control": {"block": {"wait_before_close": 300000}}}}}}}""")
+        val bridge = startBridge("a", "r/$PROBE", extra = JsonObject()
+            .put("Connect", JsonArray().add("tcp/127.0.0.1:${link.port}")).put("Config", impatient))
+        link.isStalled = true
+        val topics = (1..600).map { "x/$it" }
+        bridge.bus.publish(topics, size = 65_536)
+        Thread.sleep(2_000)
+        link.isStalled = false
+        await("the last message") { received.lastOrNull() == topics.last() }
+        // What was already on the way is lost, but not the messages behind it
+        val lost = topics - received.toSet()
+        assertTrue("${lost.size} messages are lost", lost.size < 200)
+        assertEquals(topics - lost.toSet(), received.distinct())
+    }
+
+    @Test
+    fun `a peer knows the clients that are connected to it`() {
+        router.close()
+        val offline = JsonObject().put("multicast", JsonObject().put("enabled", false))
+        val bridge = startBridge("a", null, extra = JsonObject().put("Mode", "peer").put("Connect", JsonArray())
+            .put("Config", JsonObject().put("scouting", offline).put("listen", JsonObject().put("endpoints", JsonArray().add(endpoint)))))
+        router = Zenoh.open(Config.fromJson("""{"mode": "client", "connect": {"endpoints": ["$endpoint"]}}"""))
+        val received = topicsAt(router)
+        val sent = AtomicInteger()
+        await("a message") {
+            bridge.bus.publish(listOf("x/1"), sent = sent)
+            received.isNotEmpty()
+        }
+        await("the number of sent messages") { sent.get() >= received.size }
+    }
+
+    @Test
+    fun `a peer knows the clients that connect while it starts`() {
+        router.close()
+        // With scouting, Zenoh normally waits for half a second before the bridge can observe the connections
+        val scouting = JsonObject().put("multicast", JsonObject().put("address", "224.0.0.224:${endpoint.substringAfterLast(':')}").put("interface", "lo"))
+        val client = CompletableFuture.supplyAsync {
+            Zenoh.open(Config.fromJson("""{"mode": "client", "connect": {"endpoints": ["$endpoint"], "timeout_ms": 20000, "exit_on_failure": true,
+                "retry": {"period_init_ms": 50, "period_max_ms": 50}}, "scouting": {"multicast": {"enabled": false}}}"""))
+        }
+        // The client is already trying, and everything that the bridge needs is loaded
+        Thread.sleep(500)
+        val bridge = startBridge("a", null, extra = JsonObject().put("Mode", "peer").put("Connect", JsonArray())
+            .put("Config", JsonObject().put("scouting", scouting).put("listen", JsonObject().put("endpoints", JsonArray().add(endpoint)))))
+        router = client.get(20, TimeUnit.SECONDS)
+        val received = topicsAt(router)
+        await("a message") {
+            bridge.bus.publish(listOf("x/1"))
+            received.isNotEmpty()
+        }
+    }
+
+    @Test
+    fun `messages wait for a node that starts much later`() {
+        router.close()
+        val offline = JsonObject().put("multicast", JsonObject().put("enabled", false))
+        val bridge = startBridge("a", null, extra = JsonObject().put("Mode", "peer").put("Connect", JsonArray())
+            .put("Config", JsonObject().put("scouting", offline).put("listen", JsonObject().put("endpoints", JsonArray().add(endpoint)))))
+        Thread.sleep(31_000)
+        bridge.bus.publish(listOf("x/before"))
+        router = Zenoh.open(Config.fromJson("""{"mode": "peer", "connect": {"endpoints": ["$endpoint"]}, "listen": {"endpoints": []}, "scouting": {"multicast": {"enabled": false}}}"""))
+        val received = topicsAt(router)
+        bridge.bus.publish(listOf("x/after"))
+        await("the messages") { received.size == 2 }
+        assertEquals(listOf("x/before", "x/after"), received)
+    }
+
+    private fun openPeer(endpoint: String) = Zenoh.open(Config.fromJson(JsonObject().put("mode", "peer").put("scouting", OFFLINE)
+        .put("listen", JsonObject().put("endpoints", JsonArray().add(endpoint))).encode())).also(closeables::add)
+
+    @Test
+    fun `a node that is only too slow for QoS 0 does not hold up the others`() {
+        router.close()
+        router = openPeer(endpoint)
+        val slowPort = ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { it.localPort }
+        val slow = topicsAt(openPeer("tcp/127.0.0.1:$slowPort"))
+        val slowLink = TcpLink(slowPort, bytesPerSecond = 600_000).also(closeables::add)
+        val healthy = topicsAt(router)
+        val bridge = startBridge("a", null, extra = JsonObject().put("Mode", "peer")
+            .put("Connect", JsonArray().add(endpoint).add("tcp/127.0.0.1:${slowLink.port}"))
+            .put("Config", JsonObject().put("scouting", OFFLINE).put("listen", JsonObject().put("endpoints", JsonArray()))))
+        await("both nodes") {
+            bridge.bus.publish(listOf("x/probe"))
+            healthy.isNotEmpty() && slow.isNotEmpty()
+        }
+
+        // 1 MB/s, a quarter of it with QoS 1
+        val start = System.nanoTime()
+        val topics = (1..20_000).map { "x/$it" }
+        var maxDelay = 0
+        topics.forEachIndexed { index, topic ->
+            while (System.nanoTime() - start < index * 1_000_000L) Thread.sleep(1)
+            bridge.bus.publishMessageToBus(BrokerMessage(topicName = topic, payload = ByteArray(1_000), qosLevel = if (index % 4 == 0) 1 else 0, isRetain = false, clientId = "test"))
+            maxDelay = maxOf(maxDelay, index - healthy.size)
+        }
+        await("all messages") { healthy.toSet().containsAll(topics) }
+        assertTrue("The healthy node was $maxDelay messages behind", maxDelay < 6_000)
+        await("the QoS 1 messages") { slow.toSet().containsAll(topics.filterIndexed { index, _ -> index % 4 == 0 }) }
+    }
+
+    @Test
+    fun `a slow node does not hold up the others when the queue is full`() {
+        router.close()
+        router = openPeer(endpoint)
+        val (slowPort, size) = ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { it.localPort } to 65_536
+        val slow = topicsAt(openPeer("tcp/127.0.0.1:$slowPort"))
+        val slowLink = TcpLink(slowPort, bytesPerSecond = 1_000_000).also(closeables::add)
+        val healthy = topicsAt(router)
+        val bridge = startBridge("a", null, extra = JsonObject().put("Mode", "peer")
+            .put("Connect", JsonArray().add(endpoint).add("tcp/127.0.0.1:${slowLink.port}"))
+            .put("Publish", JsonObject().put("MaxQueuedMb", 35))
+            .put("Config", JsonObject().put("scouting", OFFLINE).put("listen", JsonObject().put("endpoints", JsonArray()))))
+        await("both nodes") {
+            bridge.bus.publish(listOf("x/probe"))
+            healthy.isNotEmpty() && slow.isNotEmpty()
+        }
+
+        // 10 times as much as the slow link can take
+        val start = System.nanoTime()
+        val topics = (1..1_200).map { "x/$it" }
+        var maxDelay = 0
+        topics.forEachIndexed { index, topic ->
+            while (System.nanoTime() - start < index * 6_250_000L) Thread.sleep(1)
+            bridge.bus.publish(listOf(topic), size)
+            maxDelay = maxOf(maxDelay, index - healthy.size)
+        }
+        await("the last message") { healthy.lastOrNull() == topics.last() }
+        val lost = topics - healthy.toSet()
+        // Only those of about one second, until the sender notices that the queue is full
+        assertTrue("The healthy node lost ${lost.size} messages", lost.size < 200)
+        assertTrue("The healthy node was $maxDelay messages behind", maxDelay < 5 * 160)
+        assertTrue("The slow node got ${slow.size} messages", slow.size < 600)
     }
 
     @Test
@@ -796,5 +1131,6 @@ class MessageBusZenohTest {
     private companion object {
         const val QUERY_TIMEOUT_S = 3L
         const val PROBE = "test-probe"
+        val OFFLINE: JsonObject = JsonObject().put("multicast", JsonObject().put("enabled", false)).put("gossip", JsonObject().put("enabled", false))
     }
 }

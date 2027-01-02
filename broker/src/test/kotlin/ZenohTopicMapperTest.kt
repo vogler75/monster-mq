@@ -3,6 +3,7 @@ package at.rocworks
 import at.rocworks.bus.ZenohTopicMapper
 import at.rocworks.data.TopicTree
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -44,6 +45,14 @@ class ZenohTopicMapperTest {
         )
         assertEquals(listOf("#"), ZenohTopicMapper.minimalFilters(listOf("factory/#", "#", "devices/+")))
         assertTrue(ZenohTopicMapper.minimalFilters(emptyList()).isEmpty())
+    }
+
+    @Test
+    fun `a first-level wildcard does not cover the filters for topics starting with $`() {
+        listOf(
+            listOf("#", "\$SYS/#"), listOf("+/x", "\$a/x", "b/#"), listOf("+/+/+", "\$SYS/broker/load", "plant/#"), listOf("+", "\$a")
+        ).forEach { assertEquals(it, ZenohTopicMapper.minimalFilters(it)) }
+        assertEquals(listOf("\$a/#"), ZenohTopicMapper.minimalFilters(listOf("\$a/#", "\$a/x", "\$a/+/y")))
     }
 
     @Test
@@ -162,7 +171,9 @@ class ZenohTopicMapperTest {
     @Test
     fun `reply keys are legal, match the query and differ between brokers`() {
         assertEquals("r/a/broker-1/temp", ZenohTopicMapper.replyKey("r/a/*/temp", "broker-1"))
-        assertEquals("foonode.x/node.x", ZenohTopicMapper.replyKey("foo$*/**", "node.x"))
+        assertEquals("foonode.x/_/_/b_", ZenohTopicMapper.replyKey("foo$*/**/*/b$*", "node.x"))
+        // Zenoh cannot send a key of more than 65,535 bytes
+        assertTrue(ZenohTopicMapper.replyKey("r" + "/*".repeat(990), "broker".repeat(10)).length < 2_100)
 
         val random = Random(3)
         val chunks = listOf("a", "b", "*", "**", "a$*", "$*b", "$*a$*", "%00")
@@ -195,6 +206,32 @@ class ZenohTopicMapperTest {
             assertNull(key, ZenohTopicMapper.mapToMqttTopic("r/$key", "", "r"))
         }
         listOf("a/+", "a/#", "").forEach { assertNull(it, ZenohTopicMapper.mapToZenohKey(it, "", "r")) }
+    }
+
+    @Test
+    fun `text that is not legal in MQTT or Zenoh gives no topic and no key`() {
+        // Half of a character, for example from a JSON escape
+        listOf("a/\uD83D", "\uDE00/a", "a\u0000").forEach {
+            assertNull(ZenohTopicMapper.mapToZenohKey(it, "", "r"))
+            assertNull(ZenohTopicMapper.mapToMqttTopic("r/$it", "", "r"))
+        }
+        // The key is shorter than the topic
+        assertNull(ZenohTopicMapper.mapToMqttTopic("x".repeat(65_530), "data/zenoh", ""))
+        assertEquals(65_535, ZenohTopicMapper.mapToMqttTopic("x".repeat(65_530), "data", "")?.length)
+    }
+
+    @Test
+    fun `the length of a key is counted in bytes`() {
+        mapOf("x".repeat(65_535) to true, "x".repeat(65_536) to false, "\u00e4".repeat(32_767) to true, "\u00e4".repeat(32_768) to false)
+            .forEach { (key, expected) -> assertEquals(expected, ZenohTopicMapper.isShortEnough(key)) }
+        assertFalse(ZenohTopicMapper.isShortEnough(ZenohTopicMapper.mapToZenohKey("$".repeat(22_000), "", "r")!!))
+    }
+
+    @Test
+    fun `only queries that nobody needs are too complex`() {
+        listOf("**", "r/**/a/**/b/**/c/**", "r/" + "a$*b$*c/".repeat(100) + "x", "r/**/a$*/b", "r/**/$*a$*/b", "r/" + "a".repeat(60_000))
+            .forEach { assertFalse(it, ZenohTopicMapper.isTooComplex(it)) }
+        listOf("**/a/**/b/**/c/**/d/**", "**/a$*b$*c", "r/" + "*/".repeat(1_000) + "x").forEach { assertTrue(it, ZenohTopicMapper.isTooComplex(it)) }
     }
 
     @Test
@@ -234,6 +271,13 @@ class ZenohTopicMapperTest {
         assertEquals("r/*/x", ZenohTopicMapper.subscriptionKey("+/zenoh/+/x", "data/zenoh", "r"))
         assertEquals("r", ZenohTopicMapper.subscriptionKey("data/+", "data/zenoh", "r"))
         assertNull(ZenohTopicMapper.subscriptionKey("data/+", "data/zenoh", ""))
+
+        // An empty level below the prefix is a topic of its own
+        mapOf("data/" to "data", "+/" to "data", "data/zenoh/" to "data/zenoh", "data/zenoh/" to "data/zenoh/").forEach { (filter, prefix) ->
+            assertEquals("r/%00", ZenohTopicMapper.subscriptionKey(filter, prefix, "r"))
+            assertEquals("%00", ZenohTopicMapper.subscriptionKey(filter, prefix, ""))
+        }
+        assertEquals("r/%00/*", ZenohTopicMapper.subscriptionKey("data//+", "data", "r"))
     }
 
     @Test

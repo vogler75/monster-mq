@@ -1,6 +1,7 @@
 package at.rocworks.peerlink
 
 import at.rocworks.bus.IMessageBus
+import at.rocworks.bus.MessageCopies
 import at.rocworks.data.BrokerMessage
 import at.rocworks.handlers.MessageHandler
 import at.rocworks.handlers.SessionHandler
@@ -9,6 +10,7 @@ import at.rocworks.peerlink.wire.*
 import org.junit.Assert.*
 import org.junit.Test
 import org.mockito.Mockito
+import java.time.Instant
 
 class InjectorTest {
 
@@ -112,5 +114,74 @@ class InjectorTest {
         // In SNAP_FILL mode, existing retained topic should be skipped
         assertEquals(1, injector.snapSkipped.sum())
         assertEquals(0, injector.injected.sum())
+    }
+
+    private val published = mutableListOf<BrokerMessage>()
+    private val passedOn = mutableListOf<String>()
+
+    private fun injector(messageBus: IMessageBus = TestMessageBus()) = Injector(
+        sourceNodeId = "peer-src",
+        sessionHandler = Mockito.mock(SessionHandler::class.java) { call ->
+            when (call.method.name) {
+                "publishMessage" -> published.add(call.getArgument(0))
+                "publishToExternalBus" -> passedOn.add(call.getArgument<BrokerMessage>(0).topicName)
+            }
+            Mockito.RETURNS_DEFAULTS.answer(call)
+        },
+        messageBus = messageBus,
+        filter = IncludeExclude.create(listOf("#"), emptyList()),
+        hook = null
+    )
+
+    private fun Injector.apply(record: Record, offset: Long = 1L, ageMs: Long = 0L) {
+        val buf = ByteArray(recordSize(record)).also { encodeRecord(it, record) }
+        val header = BatchHeader(baseOffset = offset, count = 1, recordsBytes = buf.size, sourceMonoMs = record.captureMonoMs + ageMs)
+        applyBatch(ApplyContext(epoch = 1L), BatchIn(Batch(header, buf), System.currentTimeMillis()))
+    }
+
+    @Test
+    fun `a replica has the exact time of its publisher`() {
+        val injector = injector()
+        val now = System.currentTimeMillis()
+        // The archives keep only one message for each topic and time
+        val times = (1..3).map { Instant.ofEpochMilli(now / 1_000 * 1_000 - 101).plusNanos(it * 1_000L) }
+        times.forEach {
+            injector.apply(Record(topic = "t", publishWallNs = it.epochSecond * 1_000_000_000L + it.nano), ageMs = now - it.toEpochMilli() - 50)
+        }
+        assertEquals(times, published.map { it.time })
+        // If the clocks are different, the message must nevertheless not expire too early or too late
+        listOf(-3_600_000L, 3_600_000L).forEach { difference ->
+            injector.apply(Record(topic = "t", publishWallNs = (now + difference) * 1_000_000), ageMs = 2_000)
+            assertEquals(2_000.0, (System.currentTimeMillis() - published.last().time.toEpochMilli()).toDouble(), 500.0)
+        }
+    }
+
+    @Test
+    fun `a message can have very many user properties`() {
+        val properties = List(200_000) { UserProp("key$it", "v") }
+        val injector = injector()
+        val start = System.nanoTime()
+        injector.apply(Record(topic = "t", user = properties))
+        val ms = (System.nanoTime() - start) / 1_000_000
+        assertEquals(properties.map { it.key to it.value }, published.single().userProperties)
+        assertTrue("$ms ms", ms < 2_000)
+    }
+
+    @Test
+    fun `known messages do not push out new ones on the way to Zenoh`() {
+        val bus = object : IMessageBus by TestMessageBus() {
+            override val copies = MessageCopies("b")
+            override var isCongested = false
+        }
+        val injector = injector(bus)
+        // The brokers behind Zenoh may get no other copy
+        repeat(2) { injector.apply(Record(topic = "x"), offset = 1) }
+        assertEquals(listOf("x", "x"), passedOn)
+
+        bus.isCongested = true
+        injector.apply(Record(topic = "x"), offset = 1)
+        injector.apply(Record(topic = "y"), offset = 2)
+        assertEquals(listOf("x", "x", "y"), passedOn)
+        assertEquals(listOf("x", "y"), published.map { it.topicName })
     }
 }

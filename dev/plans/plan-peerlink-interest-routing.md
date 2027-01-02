@@ -216,6 +216,7 @@ How each source of interest is classified:
 | `subscribeInternalClient` subscriptions | always, except bridge-outbound owners while `Receive.BridgeOutbound: false`. HOT_STANDBY/COLD_STANDBY components (redundancy contract C6) are always announced, whatever the broker role or `BridgeOutbound`, including COLD components that are not running. Their filters come from the redundancy component provider (below) | `VOL` |
 | Message listeners (`graphql-*`; GraphQL, Kafka streams, HMI sync, Redis, I3X) | only with `Receive.Bus: true` | `VOL` |
 | Archive group `topicFilter` (`handlers/ArchiveGroup.kt:39`), all groups including `Default` | only with `Receive.Archive: true`. HOT/COLD archive groups follow the same rule (C6): announced on every node, active or not | `PER`, never expires while configured (`expirySec` `0xFFFFFFFF`) |
+| Zenoh federation: `Zenoh.Allow` | always, because messages received through PeerLink also go to the brokers behind Zenoh | `PER`, never expires |
 | Redundancy component provider: configured filters of `HOT_STANDBY`/`COLD_STANDBY` components (C6) | always, from configuration, whether the component runs or not (archive groups: only with `Receive.Archive: true`) | `VOL` (archive groups: `PER`, as above) |
 
 **Redundancy component provider (as edge 4.1).** The tracker has a provider

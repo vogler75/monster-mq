@@ -2,6 +2,7 @@ package at.rocworks.bus
 
 import at.rocworks.Utils
 import at.rocworks.data.BrokerMessage
+import at.rocworks.data.MessageOrigin
 import io.vertx.core.json.JsonObject
 import java.time.Instant
 import java.util.Base64
@@ -10,13 +11,17 @@ import java.util.Base64
 object ZenohMessageEnvelope {
     private const val VERSION = 1
 
-    /** @param instance random id of the broker run that sent the message, because [origin] may be used twice by mistake */
-    data class Decoded(val origin: String?, val instance: String?, val message: BrokerMessage)
+    /**
+     * @param instance random id of the broker run that sent the message, because [origin] may be used twice by mistake
+     * @param topicName the topic on the sending broker, which can have other prefixes than this one
+     */
+    data class Decoded(val origin: String?, val instance: String?, val message: BrokerMessage, val topicName: String? = null)
 
     fun encode(origin: String, instance: String, message: BrokerMessage): ByteArray = JsonObject()
         .put("version", VERSION)
         .put("origin", origin)
         .put("instance", instance)
+        .put("topicName", message.topicName)
         .put("messageUuid", message.messageUuid)
         .put("messageId", message.messageId)
         .put("qos", message.qosLevel)
@@ -26,6 +31,8 @@ object ZenohMessageEnvelope {
         .put("clientId", message.clientId)
         .put("senderId", message.senderId)
         .put("time", message.time.toEpochMilli())
+        // The archives keep only one message for each topic and time, so milliseconds are not enough
+        .put("timeNanos", message.time.nano % 1_000_000)
         .put("messageExpiryInterval", message.messageExpiryInterval)
         .put("payloadFormatIndicator", message.payloadFormatIndicator)
         .put("contentType", message.contentType)
@@ -38,7 +45,8 @@ object ZenohMessageEnvelope {
             if (peerSrc != null) {
                 put("peerSource", peerSrc)
             }
-            if (message.stamp != null) put("stamp", message.stamp)
+            if (message.isWill) put("will", true)
+            message.origin?.let { put("source", it.source).put("number", it.number) }
         }
         .encode()
         .toByteArray(Charsets.UTF_8)
@@ -61,6 +69,7 @@ object ZenohMessageEnvelope {
             Decoded(
                 origin = json.getString("origin"),
                 instance = json.getString("instance"),
+                topicName = json.getString("topicName"),
                 message = BrokerMessage(
                     messageUuid = json.getString("messageUuid", Utils.getUuid()),
                     messageId = json.getInteger("messageId", 0),
@@ -72,7 +81,7 @@ object ZenohMessageEnvelope {
                     isQueued = json.getBoolean("queued", false),
                     clientId = json.getString("clientId", "zenoh"),
                     senderId = json.getString("senderId"),
-                    time = Instant.ofEpochMilli(json.getLong("time", System.currentTimeMillis())),
+                    time = Instant.ofEpochMilli(json.getLong("time", System.currentTimeMillis())).plusNanos(json.getLong("timeNanos", 0L)),
                     messageExpiryInterval = json.getLong("messageExpiryInterval"),
                     payloadFormatIndicator = json.getInteger("payloadFormatIndicator"),
                     contentType = json.getString("contentType"),
@@ -80,7 +89,8 @@ object ZenohMessageEnvelope {
                     correlationData = json.getString("correlationData")?.let(Base64.getDecoder()::decode),
                     userProperties = properties,
                     peerSource = json.getString("peerSource"),
-                    stamp = json.getLong("stamp")
+                    isWill = json.getBoolean("will", false),
+                    origin = json.getString("source")?.let { MessageOrigin(it, json.getLong("number")) }
                 )
             )
         } catch (_: Exception) {

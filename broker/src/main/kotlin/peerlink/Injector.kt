@@ -2,13 +2,15 @@ package at.rocworks.peerlink
 
 import at.rocworks.Utils
 import at.rocworks.bus.IMessageBus
-import at.rocworks.bus.MessageStamp
+import at.rocworks.bus.MessageCopies
 import at.rocworks.data.BrokerMessage
+import at.rocworks.data.MessageOrigin
 import at.rocworks.data.PeerForward
 import at.rocworks.handlers.SessionHandler
 import at.rocworks.peerlink.core.IncludeExclude
 import at.rocworks.peerlink.core.TopicFilter
 import at.rocworks.peerlink.wire.*
+import at.rocworks.virtualtrees.VirtualTopicTreeManager
 import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.UUID
@@ -16,6 +18,7 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.LongAdder
 import java.util.concurrent.locks.ReentrantLock
 import java.util.logging.Logger
+import kotlin.math.abs
 
 const val DROP_MALFORMED = 0
 const val DROP_SIZE_SOURCE = 1
@@ -37,9 +40,15 @@ const val DIV_SIZE_SOURCE = 1
 const val DIV_EXPIRED = 2
 const val NUM_DIV_REASONS = 3
 
+private const val MAX_CLOCK_DIFFERENCE_MS = 1_000L
+
 val DIV_NAMES = arrayOf("size", "size_source", "expired")
 
 const val MARK_REPLICAS_KEY = "mmq-peer-src"
+
+/** The user properties with the name of the source, for consumers that have to recognize replicas. */
+fun markReplica(properties: List<Pair<String, String>>?, source: String): List<Pair<String, String>> =
+    properties.orEmpty().filter { it.first != MARK_REPLICAS_KEY } + (MARK_REPLICAS_KEY to source)
 
 const val SNAP_NONE = 0
 const val SNAP_FILL = 1
@@ -180,8 +189,6 @@ data class ApplyContext(
     val srcRoot: String = "",
     val ownRoot: String = "",
     val epoch: Long = 0L,
-    // Edge sends real nanoseconds, which are not unique for each message
-    val sourceHasStamps: Boolean = false,
     var mode: Int = SNAP_NONE,
     var present: Map<String, Long>? = null,
     var rttHalf: Long = 0L,
@@ -201,7 +208,8 @@ class Injector(
     val fetchMaxRecords: Int = 4096,
     val pace: Pacer = Pacer(),
     val rate: RateLimiter = RateLimiter(),
-    val logger: Logger = Utils.getLogger(Injector::class.java)
+    val logger: Logger = Utils.getLogger(Injector::class.java),
+    private val manager: PeerLinkManager? = null
 ) {
     val appliedNext = AtomicLong(0)
     val batches = LongAdder()
@@ -220,6 +228,7 @@ class Injector(
     val paced = LongAdder()
     val willResent = LongAdder()
     val hist = LatencyHist()
+    private val copies = manager?.copies ?: messageBus.copies ?: MessageCopies(sourceNodeId)
 
     fun diverge(reason: Int, topic: String) {
         diverged[reason].increment()
@@ -356,20 +365,24 @@ class Injector(
             return
         }
 
+        // A snapshot has no origin, because the retained store does not keep it
+        val isSnapshot = isSnapshotBatch || v.snapshot()
+        val origin = if (isSnapshot) null else v.origin()
+            // Every broker that pulls this record derives the same one
+            ?: if (messageBus.copies != null) MessageOrigin("$sourceNodeId/${java.lang.Long.toHexString(ac.epoch)}", off) else null
+        if (manager != null && origin?.nodeId == manager.nodeId) {
+            // A message of this broker that the source got through Zenoh
+            zenohDupSkipped.increment()
+            return
+        }
+
         val clientID = v.clientIDString()
         if (v.will()) {
             val connectedLocally = sessionHandler.isConnected(clientID)
             val sessionSince = hook != null && hook.sessions.since(clientID, (System.nanoTime() - ageMs * 1_000_000L))
             if (connectedLocally || sessionSince) {
                 dropped[DROP_WILL_SUPERSEDED].increment()
-                if (retain) {
-                    val localRetained = sessionHandler.messageHandler.getRetainedStore()[topic]
-                    if (localRetained != null && localRetained.payload.isNotEmpty() && hook != null) {
-                        if (hook.recapture(localRetained, now / 1000L)) {
-                            willResent.increment()
-                        }
-                    }
-                }
+                if (retain && sessionHandler.resendRetained(topic)) willResent.increment()
                 return
             }
         }
@@ -398,24 +411,28 @@ class Injector(
             snapshot = v.snapshot()
         )
 
-        // Every broker that pulls this record derives the same id
         val msb = SessionTimes.hashId(sourceNodeId) xor ac.epoch
         val lsb = if (isSnapshotBatch) UUID.randomUUID().leastSignificantBits else off
         val msgUuid = UUID(msb, lsb).toString()
         val q = v.qos().toInt()
-        var createdSec = maxOf((now - ageMs) / 1000L, 1L)
+        var createdMs = maxOf(now - ageMs, 1L)
+        val wallMs = v.publishWallNs / 1_000_000L - ac.skewMs
         var mei: Long? = if (v.expirySec > 0L) v.expirySec else null
         if (v.snapshot()) {
-            val wallMs = v.publishWallNs / 1_000_000L - ac.skewMs
-            val c = maxOf(wallMs / 1000L, 1L)
-            if (wallMs > 0 && c < createdSec) {
+            if (wallMs in 1 until createdMs) {
                 if (mei != null && mei > 0L) {
-                    mei = minOf(mei + (createdSec - c), 0xFFFFFFFFL)
+                    mei = minOf(mei + (createdMs - wallMs) / 1000L, 0xFFFFFFFFL)
                 }
-                createdSec = c
+                createdMs = wallMs
             }
+        } else if (abs(wallMs - createdMs) < MAX_CLOCK_DIFFERENCE_MS) {
+            // The exact time, as in the copy from Zenoh. With different clocks the message would not expire in time
+            createdMs = wallMs
         }
 
+        // The copy that can arrive through Zenoh has to be handled in the same way
+        val isReplica = origin == null || manager == null || messageBus.copies == null || !messageBus.isFederated(topic) ||
+            manager.isReplica(topic, origin)
         val userProps = mutableListOf<Pair<String, String>>()
         val it = v.propIter()
         var contentType: String? = null
@@ -430,17 +447,13 @@ class Injector(
                 PropUserProperty -> {
                     val pair = splitUserProperty(item.value)
                     if (pair != null) {
-                        userProps.add(String(pair.first, StandardCharsets.UTF_8) to String(pair.second, StandardCharsets.UTF_8))
+                        userProps += String(pair.first, StandardCharsets.UTF_8) to String(pair.second, StandardCharsets.UTF_8)
                     }
                 }
             }
         }
-        if (markReplicas) {
-            userProps.removeAll { it.first == MARK_REPLICAS_KEY }
-            userProps.add(MARK_REPLICAS_KEY to sourceNodeId)
-        }
 
-        val msg = BrokerMessage(
+        val msg = VirtualTopicTreeManager.canonical(BrokerMessage(
             messageUuid = msgUuid,
             topicName = topic,
             payload = v.payload,
@@ -449,9 +462,10 @@ class Injector(
             isDup = false,
             senderId = clientID,
             clientId = clientID,
-            time = Instant.ofEpochSecond(createdSec),
+            // The archives keep only one message for each topic and time, so milliseconds are not enough
+            time = Instant.ofEpochMilli(createdMs).plusNanos(if (createdMs == wallMs) v.publishWallNs % 1_000_000L else 0L),
             username = fwd.username,
-            peer = fwd,
+            peer = if (isReplica) fwd else null,
             peerSource = sourceNodeId,
             isWill = v.will(),
             messageExpiryInterval = mei,
@@ -459,12 +473,50 @@ class Injector(
             responseTopic = responseTopic,
             correlationData = correlationData,
             payloadFormatIndicator = if (v.hasPayloadFormat()) (v.payloadFormat.toInt() and 1) else null,
-            userProperties = if (userProps.isNotEmpty()) userProps else null,
-            stamp = v.publishWallNs.takeIf { ac.sourceHasStamps && !v.snapshot() && MessageStamp.isStamp(it) }
-        )
-        if (messageBus.isExternalTransport && !messageBus.rememberMessageUuid(MessageStamp.linkId(msg))) {
-            zenohDupSkipped.increment()
+            userProperties = if (markReplicas && isReplica) markReplica(userProps, sourceNodeId) else userProps.ifEmpty { null },
+            origin = origin
+        ))
+        if (msg == null) {
+            rejected.increment()
             return
+        }
+
+        fun apply(message: BrokerMessage) {
+            if (stale) {
+                sessionHandler.applyRetainedOnly(message)
+                retainOnly.increment()
+                hook?.echo?.record(topic, v.payload, true, System.nanoTime())
+            } else {
+                sessionHandler.publishMessage(message)
+                injected.increment()
+                if (isSnapRecord) {
+                    snapFilled.increment()
+                }
+            }
+        }
+
+        try {
+            if (isSnapshot) {
+                // Not for Zenoh: the brokers behind it can already have newer messages
+                copies.applySnapshot(msg, ::apply)
+            } else {
+                val isNew = copies.applyOnce(msg, ::apply)
+                // A known message goes on too, because the brokers behind Zenoh may get no other copy. But most of them
+                // have got one, so the backlog after an outage must not push out new messages
+                if (!stale && (isNew || !messageBus.isCongested)) sessionHandler.publishToExternalBus(msg)
+                if (!isNew) {
+                    zenohDupSkipped.increment()
+                    return
+                }
+            }
+            appliedBytes.add(v.payload.size.toLong())
+            hist.observe(ageMs)
+        } catch (e: Exception) {
+            rejected.increment()
+            val (ok, n) = rate.allow("rejected", 10_000L)
+            if (ok) {
+                logger.warning("peerlink: replica rejected by engine [peer=$sourceNodeId, topic=$topic, error=${e.message}, suppressed=$n]")
+            }
         }
 
         if (!isSnapRecord) {
@@ -475,28 +527,6 @@ class Injector(
             val r = pace.limit(lag, fetchMaxRecords)
             if (r > 0.0 && pace.take(r)) {
                 paced.increment()
-            }
-        }
-
-        try {
-            if (stale) {
-                sessionHandler.applyRetainedOnly(msg)
-                retainOnly.increment()
-                hook?.echo?.record(topic, v.payload, true, System.nanoTime())
-            } else {
-                sessionHandler.publishMessage(msg)
-                injected.increment()
-                if (isSnapRecord) {
-                    snapFilled.increment()
-                }
-            }
-            appliedBytes.add(v.payload.size.toLong())
-            hist.observe(ageMs)
-        } catch (e: Exception) {
-            rejected.increment()
-            val (ok, n) = rate.allow("rejected", 10_000L)
-            if (ok) {
-                logger.warning("peerlink: replica rejected by engine [peer=$sourceNodeId, topic=$topic, error=${e.message}, suppressed=$n]")
             }
         }
     }

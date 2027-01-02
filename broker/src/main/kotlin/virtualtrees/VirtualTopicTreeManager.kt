@@ -3,6 +3,7 @@ package at.rocworks.virtualtrees
 import at.rocworks.Monster
 import at.rocworks.Utils
 import at.rocworks.bus.EventBusAddresses
+import at.rocworks.data.BrokerMessage
 import at.rocworks.stores.DeviceConfig
 import at.rocworks.stores.IDeviceConfigStore
 import io.vertx.core.Future
@@ -44,6 +45,15 @@ class VirtualTopicTreeManager(
 
         /** Current resolver; empty when the feature is disabled or not started. */
         fun resolver(): VtResolver = instance?.snapshot?.get() ?: VtResolver.EMPTY
+
+        /** The message with its canonical topic if it has a virtual one, or null if nobody can publish to that. */
+        fun canonical(message: BrokerMessage): BrokerMessage? {
+            val resolution = resolver().publish(message.topicName)
+            val topicName = resolution.canonical ?: return null.also {
+                instance?.logger?.fine { "Publish to virtual topic [${message.topicName}] rejected: ${resolution.reject}" }
+            }
+            return if (topicName == message.topicName) message else message.copy(topicName = topicName)
+        }
     }
 
     private val logger: Logger = Utils.getLogger(VirtualTopicTreeManager::class.java)

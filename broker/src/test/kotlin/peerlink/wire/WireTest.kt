@@ -1,5 +1,6 @@
 package at.rocworks.peerlink.wire
 
+import at.rocworks.data.MessageOrigin
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -207,6 +208,7 @@ class WireTest {
                 user = listOf(UserProp("ä", "😀"))
             ),
             Record(topic = "t", user = listOf(UserProp("a", "b"))),
+            Record(topic = "t", origin = MessageOrigin("broker-1/5f", -2)),
             Record(
                 flags = 1 or FlagRetain or FlagDup or FlagInline or FlagPayloadFormat,
                 publishWallNs = 1759500000123456789L,
@@ -252,12 +254,20 @@ class WireTest {
             assertEquals(r.contentType, recCopy.contentType)
             assertEquals(r.responseTopic, recCopy.responseTopic)
             assertArrayEquals(r.correlationData, recCopy.correlationData)
+            assertEquals(r.origin, recCopy.origin)
+            assertEquals(0, view.unknownProps)
             assertEquals(r.user.size, recCopy.user.size)
             for (i in r.user.indices) {
                 assertEquals(r.user[i].key, recCopy.user[i].key)
                 assertEquals(r.user[i].value, recCopy.user[i].value)
             }
         }
+    }
+
+    @Test
+    fun `an origin without a source is malformed`() {
+        fun origin(length: Int) = ByteBuffer.allocate(5 + length).order(ByteOrder.LITTLE_ENDIAN).put(PropOrigin).putInt(length).array()
+        listOf(0, 8).forEach { assertThrows(MalformedRecordException::class.java) { validateProps(origin(it)) } }
     }
 
     @Test
