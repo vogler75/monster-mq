@@ -4,6 +4,7 @@ import at.rocworks.bus.MessageBusZenoh
 import at.rocworks.data.BrokerMessage
 import at.rocworks.handlers.ArchiveGroup
 import at.rocworks.handlers.MessageHandler
+import at.rocworks.stores.IMessageStore
 import at.rocworks.stores.MessageArchiveType
 import at.rocworks.stores.MessageStoreMemory
 import at.rocworks.stores.MessageStoreType
@@ -13,9 +14,13 @@ import io.vertx.core.json.JsonObject
 import io.zenoh.Config
 import io.zenoh.Session
 import io.zenoh.Zenoh
+import io.zenoh.bytes.Encoding
 import io.zenoh.bytes.ZBytes
+import io.zenoh.exceptions.ZError
 import io.zenoh.handlers.Callback
 import io.zenoh.keyexpr.KeyExpr
+import io.zenoh.query.GetOptions
+import io.zenoh.query.Reply
 import io.zenoh.sample.Sample
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -28,6 +33,8 @@ import org.junit.Before
 import org.junit.Test
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.time.Duration
+import java.time.Instant
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.logging.Handler
@@ -51,14 +58,23 @@ class MessageBusZenohTest {
 
     @Before
     fun setUp() {
+        router = openRouter()
+        vertx = Vertx.vertx()
+    }
+
+    private fun openRouter(attempts: Int = 5): Session {
         val port = ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { it.localPort }
         endpoint = "tcp/127.0.0.1:$port"
-        router = Zenoh.open(Config.fromJson(JsonObject()
-            .put("mode", "router")
-            .put("listen", JsonObject().put("endpoints", JsonArray().add(endpoint)))
-            .put("scouting", JsonObject().put("multicast", JsonObject().put("enabled", false)))
-            .encode()))
-        vertx = Vertx.vertx()
+        return try {
+            Zenoh.open(Config.fromJson(JsonObject()
+                .put("mode", "router")
+                .put("listen", JsonObject().put("endpoints", JsonArray().add(endpoint)))
+                .put("scouting", JsonObject().put("multicast", JsonObject().put("enabled", false)))
+                .encode()))
+        } catch (error: ZError) {
+            // Another process can take the free port before the router opens it
+            if (attempts > 1) openRouter(attempts - 1) else throw error
+        }
     }
 
     @After
@@ -75,7 +91,8 @@ class MessageBusZenohTest {
         remotePrefix: String = "r",
         localPrefix: String = "",
         allow: List<String> = listOf("#"),
-        deny: List<String> = emptyList()
+        deny: List<String> = emptyList(),
+        stores: List<IMessageStore> = emptyList()
     ): Bridge {
         val bus = MessageBusZenoh(name, JsonObject()
             .put("Mode", "client")
@@ -83,7 +100,7 @@ class MessageBusZenohTest {
             .put("RemotePrefix", remotePrefix)
             .put("LocalPrefix", localPrefix)
             .put("Allow", JsonArray(allow))
-            .put("Deny", JsonArray(deny)))
+            .put("Deny", JsonArray(deny))) { stores }
         val messages = CopyOnWriteArrayList<BrokerMessage>()
         bus.subscribeToMessageBus { messages.add(it) }
         vertx.deployVerticle(bus).toCompletionStage().toCompletableFuture().get(20, TimeUnit.SECONDS)
@@ -110,6 +127,28 @@ class MessageBusZenohTest {
             Thread.sleep(20)
         }
     }
+
+    private class Answer(val replies: List<Reply>, val ms: Long) {
+        val samples = replies.filterIsInstance<Reply.Success>().map { it.sample }
+        val errors = replies.filterIsInstance<Reply.Error>().map { it.error.toString() }
+        /** The topics of JSON replies, or the keys of raw replies below the prefix r. */
+        val topics = samples.flatMap { sample ->
+            if (sample.encoding == Encoding.APPLICATION_JSON) JsonArray(sample.payload.toString()).map { (it as JsonObject).getString("topic") }
+            else listOf(sample.keyExpr.toString().removePrefix("r/"))
+        }.sorted()
+    }
+
+    /** Collects all replies. A query that is never answered or closed ends with an error after the timeout. */
+    private fun query(key: String): Answer {
+        val start = System.nanoTime()
+        val queue = router.get(KeyExpr.tryFrom(key), GetOptions().apply { timeout = Duration.ofSeconds(QUERY_TIMEOUT_S) })
+        val replies = generateSequence {
+            (queue.poll(2 * QUERY_TIMEOUT_S, TimeUnit.SECONDS) ?: throw AssertionError("The query [$key] did not end")).orElse(null)
+        }.toList()
+        return Answer(replies, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start))
+    }
+
+    private fun store(vararg topics: String) = MessageStoreMemory("Test").apply { addAll(topics.map { message(it) }) }
 
     private fun captureWarnings(block: (List<String>) -> Unit) {
         val warnings = CopyOnWriteArrayList<String>()
@@ -266,7 +305,79 @@ class MessageBusZenohTest {
         assertFalse(bus.rememberMessageUuid("new-0"))
     }
 
+    @Test
+    fun `queries without a result end at once`() {
+        val failing = object : IMessageStore by MessageStoreMemory("Failing") {
+            override fun findMatchingMessages(topicName: String, callback: (BrokerMessage) -> Boolean) = error("broken")
+        }
+        startBridge("a", "r/$PROBE", stores = listOf(store("plant/x")))
+        startBridge("b", "broken/$PROBE", remotePrefix = "broken", stores = listOf(failing))
+
+        listOf("r/none", "r/none/**", "r/plant/+/x", "r/**/none", "broken/x", "broken/**").forEach { key ->
+            val answer = query(key)
+            assertTrue("[$key] took ${answer.ms} ms", answer.ms < QUERY_TIMEOUT_S * 1_000 / 2)
+            assertEquals(key, emptyList<String>(), answer.topics)
+        }
+    }
+
+    @Test
+    fun `queries broader than the remote prefix return the data of the broker`() {
+        startBridge("a", "site/r/$PROBE", remotePrefix = "site/r", localPrefix = "data",
+            stores = listOf(store("data/plant/x", "data/y", "other/z")))
+
+        listOf("**", "site/**", "*/r/**", "site/r/**", "**/r/**").forEach { key ->
+            assertEquals(key, listOf("data/plant/x", "data/y"), query(key).topics)
+        }
+    }
+
+    @Test
+    fun `queries return only allowed topics below the local prefix`() {
+        val topics = arrayOf("plant/x", "plant/secret/pin", "private/pin", "\$SYS/x", "lab/x/y")
+        startBridge("a", "r/lab/x/$PROBE", allow = listOf("plant/#", "lab/+/#"), deny = listOf("plant/secret/#"), stores = listOf(store(*topics)))
+
+        // The query overlaps both filters, but each topic is returned once
+        assertEquals(listOf("lab/x/y", "plant/x"), query("r/**").topics)
+        assertEquals(listOf("lab/x/y"), query("r/lab/**").topics)
+        listOf("r/plant/secret/pin", "r/plant/secret/*", "r/private/pin", "r/*/pin").forEach {
+            assertEquals(it, emptyList<String>(), query(it).topics)
+        }
+    }
+
+    @Test
+    fun `query wildcards at any position return only matching topics`() {
+        startBridge("a", "r/$PROBE", stores = listOf(store(
+            "temp", "plant/a/temp", "plant/b/c/temp", "plant/b/c/press", "private/pin", "plant", "plant/line1/temp", "plant/line2/temp"
+        )))
+
+        mapOf(
+            "r/**/temp" to listOf("plant/a/temp", "plant/b/c/temp", "plant/line1/temp", "plant/line2/temp", "temp"),
+            "r/plant/**/c/*" to listOf("plant/b/c/press", "plant/b/c/temp"),
+            "r/plant/line$*/temp" to listOf("plant/line1/temp", "plant/line2/temp"),
+            "r/plant/*/temp" to listOf("plant/a/temp", "plant/line1/temp", "plant/line2/temp"),
+            "r/p$*/**/p$*" to listOf("plant/b/c/press", "private/pin"),
+            "**/press" to listOf("plant/b/c/press"),
+            "r/plant/a/temp" to listOf("plant/a/temp")
+        ).forEach { (key, topics) -> assertEquals(key, topics, query(key).topics) }
+    }
+
+    @Test
+    fun `expired messages are not returned`() {
+        fun message(topic: String, ageSeconds: Long, payload: String) = BrokerMessage(
+            topicName = topic, payload = payload.toByteArray(), qosLevel = 0, isRetain = true, clientId = "test",
+            time = Instant.now().minusSeconds(ageSeconds), messageExpiryInterval = 60
+        )
+        val retained = MessageStoreMemory("Retained").apply { addAll(listOf(message("x", 120, "old"), message("y", 120, "old"), message("z", 0, "new"))) }
+        val lastValues = MessageStoreMemory("Lastval").apply { addAll(listOf(message("x", 0, "last"), message("z", 0, "last"))) }
+        startBridge("a", "r/$PROBE", stores = listOf(retained, lastValues))
+
+        assertEquals("last", query("r/x").samples.single().payload.toString())
+        assertEquals("new", query("r/z").samples.single().payload.toString())
+        assertEquals(emptyList<String>(), query("r/y").topics)
+        assertEquals(listOf("x", "z"), query("r/*").topics)
+    }
+
     private companion object {
+        const val QUERY_TIMEOUT_S = 3L
         const val PROBE = "test-probe"
     }
 }

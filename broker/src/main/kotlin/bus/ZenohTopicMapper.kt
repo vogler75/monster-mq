@@ -1,5 +1,7 @@
 package at.rocworks.bus
 
+import io.zenoh.keyexpr.KeyExpr
+
 /**
  * Translates between local MQTT names and Zenoh key expressions.
  *
@@ -34,19 +36,64 @@ object ZenohTopicMapper {
             ?.takeIf(::isConcreteTopic)
     }
 
-    /** Maps the key expression of a Zenoh query to an MQTT filter for the message stores. */
-    fun mapQueryToMqttFilter(queryKey: String, localPrefix: String, remotePrefix: String): String? {
+    /**
+     * MQTT filters that find every topic a Zenoh query can match in the message stores. The query may be broader than
+     * [remotePrefix], for example `**`. The filters can match more than the query, because MQTT has no equivalent for
+     * levels after `**` or for wildcards inside a level, so the topics found must be checked with the query itself.
+     */
+    fun storeFilters(queryKey: String, localPrefix: String, remotePrefix: String): List<String> {
+        val prefixLevels = remotePrefix.trim('/').let { if (it.isEmpty()) emptyList() else it.split('/') }
+        // ** can stand for any number of prefix levels, so there can be several remainders
+        val remainders = prefixLevels.fold(setOf(queryKey.split('/'))) { queries, level ->
+            queries.flatMapTo(linkedSetOf()) { afterLevel(it, level) }
+        }
+        return minimalFilters(remainders.mapNotNull { storeFilter(it, localPrefix.trim('/')) })
+    }
+
+    /** What is left of a query after [level], the next level of a key. */
+    private fun afterLevel(query: List<String>, level: String): List<List<String>> {
+        val first = query.firstOrNull() ?: return emptyList()
+        val rest = query.drop(1)
+        return when {
+            // KeyExpr knows the special cases, such as levels starting with @ that wildcards do not match
+            first == "**" -> afterLevel(rest, level) + if (levelMatches("*", level)) listOf(query) else emptyList()
+            levelMatches(first, level) -> listOf(rest)
+            else -> emptyList()
+        }
+    }
+
+    private fun levelMatches(pattern: String, level: String): Boolean =
+        pattern == level || (pattern.contains('*') && KeyExpr.tryFrom(pattern).intersects(KeyExpr.tryFrom(level)))
+
+    private fun storeFilter(query: List<String>, localPrefix: String): String? {
+        val end = query.indexOf("**")
+        val levels = if (end < 0) query else query.take(end)
         // In a key expression these are ordinary characters, and no MQTT topic contains them
-        if (queryKey.contains('+') || queryKey.contains('#')) return null
-        return replacePrefix(queryKey, remotePrefix.trim('/'), localPrefix.trim('/')) { relative ->
-            mapLevels(relative) { level ->
-                when (level) {
-                    "*" -> "+"
-                    "**" -> "#"
-                    else -> decodeLevel(level)
-                }
+        if (levels.any { it.contains('+') || it.contains('#') }) return null
+        val filter = levels.map { if (it.contains('*')) "+" else decodeLevel(it) } + if (end < 0) emptyList() else listOf("#")
+        return ((if (localPrefix.isEmpty()) emptyList() else listOf(localPrefix)) + filter).joinToString("/").ifEmpty { null }
+    }
+
+    /** The MQTT filter for the topics that match both filters, or null if there are none. Ignores the rule for `$`. */
+    fun intersect(filter: String, other: String): String? {
+        val a = filter.split('/')
+        val b = other.split('/')
+        val result = mutableListOf<String>()
+        for (index in 0..maxOf(a.size, b.size)) {
+            val left = a.getOrNull(index)
+            val right = b.getOrNull(index)
+            when {
+                // # also matches the level above it
+                left == "#" -> return (result + b.drop(index)).joinToString("/")
+                right == "#" -> return (result + a.drop(index)).joinToString("/")
+                left == null && right == null -> break
+                left == null || right == null -> return null
+                left == "+" -> result.add(right)
+                right == "+" || left == right -> result.add(left)
+                else -> return null
             }
         }
+        return result.joinToString("/")
     }
 
     /** Maps a local MQTT filter to a Zenoh key expression, or null if it matches nothing below [localPrefix]. */

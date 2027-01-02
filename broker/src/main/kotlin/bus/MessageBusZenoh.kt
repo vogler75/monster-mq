@@ -4,6 +4,7 @@ import at.rocworks.Monster
 import at.rocworks.Utils
 import at.rocworks.data.BrokerMessage
 import at.rocworks.data.TopicTree
+import at.rocworks.stores.IMessageStore
 import io.vertx.core.AbstractVerticle
 import io.vertx.core.Future
 import io.vertx.core.Promise
@@ -23,12 +24,12 @@ import io.zenoh.sample.Sample
 import io.zenoh.sample.SampleKind
 import io.zenoh.query.CallbackQueryable
 import io.zenoh.query.Query
-import io.zenoh.query.ReplyOptions
 import java.util.concurrent.Callable
 
 class MessageBusZenoh(
     private val brokerId: String,
-    private val zenohConfig: JsonObject
+    private val zenohConfig: JsonObject,
+    private val currentValueStores: () -> List<IMessageStore> = ::deployedStores
 ) : AbstractVerticle(), IMessageBus {
     override val isExternalTransport: Boolean = true
 
@@ -74,7 +75,9 @@ class MessageBusZenoh(
             val config = Config.fromJson(configJson.encode())
             val opened = Zenoh.open(config)
             try {
-                val subscriptionFilters = subscriptionFilters()
+                val allowFilters = allowFilters()
+                // Without the filters covered by another one
+                val subscriptionFilters = ZenohTopicMapper.minimalFilters(allowFilters)
                 val subscriptionKeys = subscriptionFilters
                     .map { ZenohTopicMapper.subscriptionKey(it, localPrefix, remotePrefix)!! }
 
@@ -86,8 +89,16 @@ class MessageBusZenoh(
                     opened.declareSubscriber(KeyExpr.tryFrom(key), Callback<Sample> { sample -> handleSample(sample, isOwner) })
                 }
                 
-                val declaredQueryables = subscriptionKeys.map { key ->
-                    opened.declareQueryable(KeyExpr.tryFrom(key), Callback<Query> { query -> handleQuery(query) })
+                val queryHandler = ZenohQueryHandler(
+                    brokerId, localPrefix, remotePrefix, allowFilters, ::isAllowed, currentValueStores, logger
+                )
+                val queryableKeys = subscriptionKeys.map { KeyExpr.tryFrom(it) }
+                val declaredQueryables = queryableKeys.mapIndexed { index, key ->
+                    // Zenoh hands a query to every queryable it overlaps, but the first one answers for all filters
+                    opened.declareQueryable(key, Callback<Query> { query ->
+                        if (queryableKeys.indexOfFirst { it.intersects(query.keyExpr) } == index) queryHandler.handle(query)
+                        else query.close()
+                    })
                 }
 
                 session = opened
@@ -106,15 +117,12 @@ class MessageBusZenoh(
         }
     }
 
-    /** The Allow filters limited to LocalPrefix, without those covered by another one. */
-    private fun subscriptionFilters(): List<String> {
-        val filters = allow.mapNotNull { filter ->
-            ZenohTopicMapper.restrictToPrefix(filter, localPrefix)
-                // A filter that is exactly LocalPrefix has no key if RemotePrefix is empty
-                ?.takeIf { ZenohTopicMapper.subscriptionKey(it, localPrefix, remotePrefix) != null }
-                .also { if (it == null) logger.warning("Zenoh.Allow filter [$filter] matches nothing below LocalPrefix [$localPrefix] and is ignored") }
-        }
-        return ZenohTopicMapper.minimalFilters(filters)
+    /** The Allow filters limited to LocalPrefix. */
+    private fun allowFilters(): List<String> = allow.mapNotNull { filter ->
+        ZenohTopicMapper.restrictToPrefix(filter, localPrefix)
+            // A filter that is exactly LocalPrefix has no key if RemotePrefix is empty
+            ?.takeIf { ZenohTopicMapper.subscriptionKey(it, localPrefix, remotePrefix) != null }
+            .also { if (it == null) logger.warning("Zenoh.Allow filter [$filter] matches nothing below LocalPrefix [$localPrefix] and is ignored") }
     }
 
     override fun stop(stopPromise: Promise<Void>) {
@@ -174,99 +182,16 @@ class MessageBusZenoh(
         }
     }
 
-    private fun handleQuery(query: Query) {
-        val key = query.keyExpr.toString()
-        val topicPattern = ZenohTopicMapper.mapQueryToMqttFilter(key, localPrefix, remotePrefix) ?: return
-
-        try {
-            val repliedTopics = mutableSetOf<String>()
-            val matchedMessages = mutableListOf<BrokerMessage>()
-
-            // 1. Retrieve from Retained Store
-            Monster.getRetainedStore()?.let { store ->
-                store.findMatchingMessages(topicPattern) { message ->
-                    if (repliedTopics.add(message.topicName)) {
-                        matchedMessages.add(message)
-                    }
-                    true // continue matching
-                }
-            }
-
-            // 2. Retrieve from Deployed LastValueStores (LVS)
-            Monster.getArchiveHandler()?.getDeployedArchiveGroups()?.values?.forEach { group ->
-                group.lastValStore?.let { store ->
-                    store.findMatchingMessages(topicPattern) { message ->
-                        if (repliedTopics.add(message.topicName)) {
-                            matchedMessages.add(message)
-                        }
-                        true // continue matching
-                    }
-                }
-            }
-
-            if (matchedMessages.isEmpty()) return
-
-            if (matchedMessages.size == 1) {
-                replyToQuery(query, matchedMessages.first())
-            } else {
-                replyMultipleToQuery(query, key, matchedMessages)
-            }
-        } catch (error: Exception) {
-            logger.warning("Error processing Zenoh query for [$key]: ${error.message}")
-        }
-    }
-
-    private fun replyToQuery(query: Query, message: BrokerMessage) {
-        val mappedKey = ZenohTopicMapper.mapToZenohKey(message.topicName, localPrefix, remotePrefix) ?: return
-        try {
-            val options = ReplyOptions().apply {
-                encoding = Encoding.APPLICATION_OCTET_STREAM
-                attachment = ZBytes.from(ZenohMessageEnvelope.encode(brokerId, message))
-            }
-            query.reply(KeyExpr.tryFrom(mappedKey), ZBytes.from(message.payload), options)
-        } catch (error: Exception) {
-            logger.warning("Failed to send Zenoh query reply for [${message.topicName}]: ${error.message}")
-        }
-    }
-
-    private fun replyMultipleToQuery(query: Query, queryKey: String, messages: List<BrokerMessage>) {
-        try {
-            val jsonArray = JsonArray()
-            messages.forEach { msg ->
-                val payloadStr = try {
-                    val str = msg.payload.toString(Charsets.UTF_8)
-                    if (str.toByteArray(Charsets.UTF_8).contentEquals(msg.payload)) {
-                        str
-                    } else {
-                        java.util.Base64.getEncoder().encodeToString(msg.payload)
-                    }
-                } catch (_: Exception) {
-                    java.util.Base64.getEncoder().encodeToString(msg.payload)
-                }
-
-                val msgJson = JsonObject()
-                    .put("topic", msg.topicName)
-                    .put("payload", payloadStr)
-                    .put("qos", msg.qosLevel)
-                    .put("clientId", msg.clientId)
-                    .put("messageUuid", msg.messageUuid)
-                    .put("timestamp", msg.time.toEpochMilli())
-                jsonArray.add(msgJson)
-            }
-
-            val options = ReplyOptions().apply {
-                encoding = Encoding.APPLICATION_JSON
-            }
-            query.reply(KeyExpr.tryFrom(queryKey), ZBytes.from(jsonArray.encode()), options)
-        } catch (error: Exception) {
-            logger.warning("Failed to send consolidated Zenoh query reply: ${error.message}")
-        }
-    }
-
     private fun isAllowed(topic: String): Boolean =
         allow.any { TopicTree.matches(it, topic) } && deny.none { TopicTree.matches(it, topic) }
 
     override fun rememberMessageUuid(messageUuid: String): Boolean = remember(messageUuid)
 
     private fun remember(messageUuid: String): Boolean = seenMessages.add(messageUuid)
+
+    private companion object {
+        /** Retained messages come first, so they win over the last values of the archive groups. */
+        fun deployedStores(): List<IMessageStore> = listOfNotNull(Monster.getRetainedStore()) +
+            Monster.getArchiveHandler()?.getDeployedArchiveGroups()?.values.orEmpty().mapNotNull { it.lastValStore }
+    }
 }

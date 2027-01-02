@@ -119,7 +119,10 @@ non-UTF-8 payloads become Base64 strings without a separate encoding flag.
 the Zenoh side. Both default to empty strings. The explicit prefix in the example
 keeps broker publications under `monstermq/mqtt`.
 
-`Allow`/`Deny` filter live publications. Query processing currently does not apply
-`Deny` or per-user MQTT ACL checks to individual returned topics. Configure Zenoh
-network access controls for query access; these publication filters are not an
-authorization boundary for current-value queries.
+Only topics below `LocalPrefix` that pass `Allow` and `Deny` are returned, and expired messages are left
+out. Per-user MQTT ACLs are not applied: anyone who can query the Zenoh network can read all allowed topics.
+Use the access control of the Zenoh network to restrict queries further.
+
+All Zenoh wildcards are supported, including `**` at any position and `$*` inside a level. Queries broader
+than `RemotePrefix`, such as `**`, return the matching topics of the broker. A query without a match ends
+at once without a reply.

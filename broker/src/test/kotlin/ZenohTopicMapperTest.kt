@@ -1,6 +1,7 @@
 package at.rocworks
 
 import at.rocworks.bus.ZenohTopicMapper
+import at.rocworks.data.TopicTree
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -101,15 +102,73 @@ class ZenohTopicMapperTest {
     }
 
     @Test
-    fun `query expressions map to mqtt filters`() {
-        fun map(key: String, localPrefix: String = "") = ZenohTopicMapper.mapQueryToMqttFilter(key, localPrefix, "monstermq/mqtt")
+    fun `query expressions map to store filters`() {
+        fun map(key: String, localPrefix: String = "", remotePrefix: String = "monstermq/mqtt") =
+            ZenohTopicMapper.storeFilters(key, localPrefix, remotePrefix)
 
-        assertEquals("sensors/#", map("monstermq/mqtt/sensors/**"))
-        assertEquals("data/zenoh/sensors/+/temp", map("monstermq/mqtt/sensors/*/temp", "data/zenoh"))
-        assertEquals("/a*/+", map("monstermq/mqtt/%00/a%2A/*"))
+        assertEquals(listOf("sensors/#"), map("monstermq/mqtt/sensors/**"))
+        assertEquals(listOf("data/zenoh/sensors/+/temp"), map("monstermq/mqtt/sensors/*/temp", "data/zenoh"))
+        assertEquals(listOf("/a*/+"), map("monstermq/mqtt/%00/a%2A/*"))
         // A literal + in a query must not turn into an MQTT wildcard
-        assertNull(map("monstermq/mqtt/sensors/+/temp"))
-        assertNull(map("other/**"))
+        assertEquals(emptyList<String>(), map("monstermq/mqtt/sensors/+/temp"))
+        assertEquals(listOf("a/#"), map("x+y/a/**", remotePrefix = "x+y"))
+
+        // # is only allowed at the end, and MQTT has no wildcard inside a level
+        assertEquals(listOf("#"), map("monstermq/mqtt/**/temp"))
+        assertEquals(listOf("plant/#"), map("monstermq/mqtt/plant/**/temp"))
+        assertEquals(listOf("plant/+/temp"), map("monstermq/mqtt/plant/line$*/temp"))
+    }
+
+    @Test
+    fun `queries broader than the remote prefix map to store filters`() {
+        fun map(key: String, localPrefix: String = "", remotePrefix: String = "monstermq/mqtt") =
+            ZenohTopicMapper.storeFilters(key, localPrefix, remotePrefix)
+
+        listOf("**", "monstermq/**", "*/mqtt/**", "**/mqtt/**", "mon$*/**", "monstermq/mqtt/**").forEach {
+            assertEquals(it, listOf("#"), map(it))
+            assertEquals(it, listOf("data/#"), map(it, "data"))
+        }
+        assertEquals(listOf("a/+"), map("*/*/a/*"))
+        // ** covers the first level of the prefix or also matches below it
+        assertEquals(listOf("#"), map("**/b/x", remotePrefix = "a/b"))
+        assertEquals(listOf("data"), map("monstermq/*", "data"))
+        listOf("other/**", "*", "monstermq/*", "*/x/**", "root/**").forEach { assertEquals(it, emptyList<String>(), map(it)) }
+        // Zenoh wildcards do not match levels starting with @
+        assertEquals(emptyList<String>(), map("**", remotePrefix = "@site"))
+        assertEquals(listOf("#"), map("@site/**", remotePrefix = "@site"))
+    }
+
+    @Test
+    fun `store filters find every topic that a query matches`() {
+        val random = Random(2)
+        val levels = listOf("a", "b", "ab", "", "\$", "@a")
+        val chunks = listOf("a", "b", "ab", "*", "**", "a$*", "$*b", "%00", "%24", "%40a")
+        var matches = 0
+        repeat(20_000) {
+            val query = KeyExpr.autocanonize((0..random.nextInt(4)).joinToString("/") { chunks.random(random) }).toString()
+            val topic = (0..random.nextInt(4)).joinToString("/") { levels.random(random) }
+            val prefix = listOf("", "a", "a/b").random(random)
+            val key = ZenohTopicMapper.mapToZenohKey(topic, "", prefix) ?: return@repeat
+            if (KeyExpr.tryFrom(query).intersects(KeyExpr.tryFrom(key))) {
+                matches++
+                val filters = ZenohTopicMapper.storeFilters(query, "", prefix)
+                // The MQTT rule for topics starting with $ does not apply to the stores
+                assertTrue("$query $key $filters", filters.any { TopicTree.matches("x/$it", "x/$topic") })
+            }
+        }
+        assertTrue(matches > 1_000)
+    }
+
+    @Test
+    fun `mqtt filters are intersected`() {
+        listOf(
+            Triple("#", "a/+", "a/+"), Triple("a/#", "a", "a"), Triple("a/#", "+/b/#", "a/b/#"), Triple("+/b", "a/+", "a/b"),
+            Triple("+", "+", "+"), Triple("a/b", "a/b", "a/b"), Triple("a", "a/b", null), Triple("a/+", "b/#", null),
+            Triple("a/+", "a", null), Triple("#", "#", "#"), Triple("#", "\$SYS/#", "\$SYS/#")
+        ).forEach { (a, b, expected) ->
+            assertEquals(expected, ZenohTopicMapper.intersect(a, b))
+            assertEquals(expected, ZenohTopicMapper.intersect(b, a))
+        }
     }
 
     @Test
@@ -124,7 +183,7 @@ class ZenohTopicMapperTest {
     fun `prefixes match complete levels only`() {
         assertNull(ZenohTopicMapper.mapToZenohKey("data/zenoh/secret", "data/zen", "r"))
         assertNull(ZenohTopicMapper.mapToMqttTopic("root/x", "data", "ro"))
-        assertNull(ZenohTopicMapper.mapQueryToMqttFilter("root/**", "data", "ro"))
+        assertTrue(ZenohTopicMapper.storeFilters("root/**", "data", "ro").isEmpty())
         assertNull(ZenohTopicMapper.subscriptionKey("data/zenoh/#", "data/zen", "r"))
 
         // The prefix itself is the root of the mounted tree
@@ -178,7 +237,7 @@ class ZenohTopicMapperTest {
             assertEquals("r/$key", ZenohTopicMapper.mapToZenohKey(topic, "", "r"))
             assertEquals(topic, ZenohTopicMapper.mapToMqttTopic("r/$key", "", "r"))
             assertEquals("r/$key/**", ZenohTopicMapper.subscriptionKey("$topic/#", "", "r"))
-            assertEquals("$topic/#", ZenohTopicMapper.mapQueryToMqttFilter("r/$key/**", "", "r"))
+            assertEquals(listOf("$topic/#"), ZenohTopicMapper.storeFilters("r/$key/**", "", "r"))
         }
         assertEquals("r/%00", ZenohTopicMapper.mapToZenohKey("data/", "data", "r"))
         assertEquals("data/", ZenohTopicMapper.mapToMqttTopic("r/%00", "data", "r"))
