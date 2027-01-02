@@ -234,6 +234,43 @@ class Monster(args: Array<String>) {
 
         fun isFeatureEnabled(feature: String): Boolean = enabledFeatures.contains(feature)
 
+        internal fun configuredFeatures(config: JsonObject): Set<String> {
+            val features = config.getJsonObject("Features", JsonObject())
+            return Features.all.filter { features.getBoolean(it, it != Features.VirtualTopicTrees) }.toSet() // VirtualTopicTrees is opt-in
+        }
+
+        internal fun createMessageBus(config: JsonObject): IMessageBus {
+            val zenoh = config.getJsonObject("Zenoh", JsonObject())
+            // Read from the configuration, because the bus is created before the enabled features are published
+            val zenohFeature = Features.Zenoh in configuredFeatures(config)
+            val zenohEnabled = zenoh.getBoolean("Enabled", false) && zenohFeature
+            if (zenoh.getBoolean("Enabled", false) && !zenohFeature) {
+                logger.warning("Zenoh.Enabled is ignored, because the feature Zenoh is disabled")
+            }
+
+            val kafka = config.getJsonObject("Kafka", JsonObject())
+            val kafkaBus = kafka.getJsonObject("Bus", JsonObject())
+            val kafkaBusEnabled = kafkaBus.getBoolean("Enabled", false)
+
+            require(!(zenohEnabled && kafkaBusEnabled)) { "Both Kafka bus and Zenoh federation cannot be enabled simultaneously." }
+
+            return when {
+                zenohEnabled -> {
+                    val brokerId = config.getString("NodeName")?.takeIf { it.isNotBlank() }
+                        ?: try {
+                            java.net.InetAddress.getLocalHost().hostName
+                        } catch (_: Exception) {
+                            "node-${java.util.UUID.randomUUID()}"
+                        }
+                    MessageBusZenoh(brokerId, zenoh)
+                }
+                kafkaBusEnabled -> MessageBusKafka(
+                    kafka.getString("Servers", ""), kafkaBus.getString("Topic", "monster"), kafka.getJsonObject("Config")
+                )
+                else -> MessageBusVertx()
+            }
+        }
+
         private fun publishEnabledFeatures(vertx: Vertx, features: Set<String>): Future<String> {
             enabledFeatures = features
             val nodeId = getClusterNodeId(vertx)
@@ -1643,8 +1680,7 @@ MORE INFO:
                     .compose { vertx.deployVerticle(healthHandler) }
                     .compose {
                         // Resolve feature flags from top-level Features config block
-                        val featuresConfig = configJson.getJsonObject("Features", JsonObject())
-                        val enabled = Features.all.filter { featuresConfig.getBoolean(it, it != Features.VirtualTopicTrees) }.toSet() // VirtualTopicTrees is opt-in
+                        val enabled = configuredFeatures(configJson)
                         logger.info("Enabled features: $enabled")
                         publishEnabledFeatures(vertx, enabled)
                     }
@@ -1947,45 +1983,13 @@ MORE INFO:
     }
 
     private fun getMessageBus(vertx: Vertx): Pair<IMessageBus, Future<String>> {
-        val zenoh = configJson.getJsonObject("Zenoh", JsonObject())
-        val zenohEnabled = zenoh.getBoolean("Enabled", false)
-
-        val kafka = configJson.getJsonObject("Kafka", JsonObject())
-        val kafkaServers = kafka.getString("Servers", "")
-        val kafkaConfig = kafka.getJsonObject("Config")
-
-        val kafkaBus = kafka.getJsonObject("Bus", JsonObject())
-        val kafkaBusEnabled = kafkaBus.getBoolean("Enabled", false)
-        val kafkaBusTopic = kafkaBus.getString("Topic", "monster")
-
-        if (zenohEnabled && kafkaBusEnabled) {
-            logger.severe("Configuration Error: Both Kafka bus and Zenoh federation cannot be enabled simultaneously.")
+        val bus = try {
+            createMessageBus(configJson)
+        } catch (e: Exception) {
+            logger.severe("Configuration Error: ${e.message}")
             exitProcess(1)
         }
-
-        return when {
-            zenohEnabled -> {
-                val brokerId = configJson.getString("NodeName")?.takeIf { it.isNotBlank() }
-                    ?: try {
-                        java.net.InetAddress.getLocalHost().hostName
-                    } catch (_: Exception) {
-                        "node-${java.util.UUID.randomUUID()}"
-                    }
-                val bus = MessageBusZenoh(brokerId, zenoh)
-                val busReady = vertx.deployVerticle(bus)
-                bus to busReady
-            }
-            kafkaBusEnabled -> {
-                val bus = MessageBusKafka(kafkaServers, kafkaBusTopic, kafkaConfig)
-                val busReady = vertx.deployVerticle(bus)
-                bus to busReady
-            }
-            else -> {
-                val bus = MessageBusVertx()
-                val busReady = vertx.deployVerticle(bus)
-                bus to busReady
-            }
-        }
+        return bus to vertx.deployVerticle(bus as Verticle)
     }
 
     /**

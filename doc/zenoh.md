@@ -32,6 +32,8 @@ Broker B uses the same configuration with `NodeName: broker-b`. Peer discovery n
 both machines to share a multicast-capable network; UDP multicast must not be blocked by the host
 firewall, VLAN, or container network.
 
+`Zenoh.Enabled` has no effect if `Features.Zenoh` is `false`. Both are needed; the feature is on by default.
+
 A starting configuration is available at [`config-zenoh.yaml`](../broker/configs/config-zenoh.yaml).
 
 MQTT topic `factory/line1/temperature` maps to Zenoh key
