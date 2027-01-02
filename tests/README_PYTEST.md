@@ -34,6 +34,15 @@ Use `run.sh` which automatically loads `.env`:
 ./run.sh pytest_tests/mqtt3/test_basic_pubsub.py::test_basic_pubsub_qos0  # run one test
 ```
 
+The Zenoh federation tests start two brokers of their own from `broker/target`, so they only need a build:
+
+```bash
+(cd ../broker && mvn package -DskipTests)
+./run.sh pytest_tests/mqtt3/test_zenoh_federation.py
+```
+
+Set `ZENOH_BROKER_A_PORT` and `ZENOH_BROKER_B_PORT` to test two running brokers instead.
+
 ### Skip test groups
 
 Set `SKIP_<GROUP>=1` in `.env` or inline:

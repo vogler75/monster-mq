@@ -85,7 +85,7 @@ internal class ZenohConnection(
             val linked = synchronized(lock) { hasLink(session ?: return) }
             if (linked == isLinked) return
             isLinked = linked
-            if (linked) logger.info("Zenoh is connected to another node again")
+            if (linked) logger.info("Zenoh is connected to another node")
             else logger.warning("Zenoh has lost the connection to all other nodes. Messages are not federated until it is back")
         } catch (error: Exception) {
             logger.fine { "Unable to read the state of the Zenoh session: ${reason(error)}" }
