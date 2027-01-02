@@ -16,6 +16,7 @@ import io.zenoh.bytes.ZBytes
 import io.zenoh.handlers.Callback
 import io.zenoh.keyexpr.KeyExpr
 import io.zenoh.pubsub.PutOptions
+import io.zenoh.qos.CongestionControl
 import io.zenoh.qos.Reliability
 import io.zenoh.sample.Sample
 import io.zenoh.sample.SampleKind
@@ -43,6 +44,8 @@ class MessageBusZenoh(
     private val queryLimits = ZenohQueryHandler.Limits(zenohConfig.getJsonObject("Queries", JsonObject()))
 
     private val requireConnection = zenohConfig.getBoolean("RequireConnection", false)
+
+    private val sender = ZenohSender(ZenohSender.Limits(zenohConfig.getJsonObject("Publish", JsonObject())), logger, ::send)
 
     @Volatile private var connection: ZenohConnection? = null
     private val publishWarning = RateLimitedWarning(logger)
@@ -81,10 +84,12 @@ class MessageBusZenoh(
             logger
         )
         connection = opening
+        sender.start()
         opening.start().onComplete { result ->
             if (result.succeeded() || !requireConnection) startPromise.tryComplete()
             else {
                 // Vert.x does not call stop after a failed start
+                sender.close()
                 opening.close()
                 startPromise.tryFail("Unable to start Zenoh federation: ${sessionConfig.reason(result.cause())}")
             }
@@ -136,6 +141,7 @@ class MessageBusZenoh(
 
     override fun stop(stopPromise: Promise<Void>) {
         vertx.executeBlocking(Callable<Void?> {
+            sender.close()
             connection?.close()
             null
         }).onComplete { stopPromise.complete() }
@@ -147,20 +153,26 @@ class MessageBusZenoh(
     }
 
     override fun publishMessageToBus(message: BrokerMessage) {
-        val session = connection?.session ?: return
-        if (!isAllowed(message.topicName)) return
+        if (connection?.session == null || !isAllowed(message.topicName)) return
         val zenohKey = ZenohTopicMapper.mapToZenohKey(message.topicName, localPrefix, remotePrefix) ?: return
         remember(message.messageUuid)
+        sender.offer(ZenohSender.Item(zenohKey, message) {})
+    }
 
+    private fun send(item: ZenohSender.Item, control: CongestionControl) {
         try {
+            val session = connection?.session ?: return
             val options = PutOptions().apply {
                 encoding = Encoding.APPLICATION_OCTET_STREAM
                 reliability = Reliability.RELIABLE
-                attachment = ZBytes.from(ZenohMessageEnvelope.encode(brokerId, instanceId, message))
+                congestionControl = control
+                attachment = ZBytes.from(ZenohMessageEnvelope.encode(brokerId, instanceId, item.message))
             }
-            session.put(KeyExpr.tryFrom(zenohKey), ZBytes.from(message.payload), options)
-        } catch (error: Exception) {
-            publishWarning.warn { "Failed to publish [${message.topicName}] to Zenoh: ${error.message}" }
+            session.put(KeyExpr.tryFrom(item.key), ZBytes.from(item.message.payload), options)
+            item.onSent()
+        } catch (error: Throwable) {
+            // The thread of the sender must survive any problem with a single message
+            publishWarning.warn { "Failed to publish [${item.message.topicName}] to Zenoh: ${error.message}" }
         }
     }
 
@@ -182,7 +194,8 @@ class MessageBusZenoh(
             }
             if (decoded.instance == instanceId || !remember(decoded.message.messageUuid)) return
             if (decoded.origin == brokerId) checkNodeName(decoded)
-            vertx.runOnContext { callback?.invoke(decoded.message) }
+            // Not vertx.runOnContext: it uses a new context for each thread of Zenoh, which changes the order
+            context.runOnContext { callback?.invoke(decoded.message) }
         } catch (error: Exception) {
             consumeWarning.warn { "Failed to consume Zenoh sample: ${error.message}" }
         }

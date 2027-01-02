@@ -744,6 +744,38 @@ class MessageBusZenohTest {
         }
     }
 
+    @Test
+    fun `a burst of QoS 1 messages arrives completely and in order`() {
+        val sender = startBridge("a", null)
+        val receiver = startBridge("b", "r/$PROBE")
+        val payload = ByteArray(4_096)
+        val topics = (1..10_000).map { "burst/$it" }
+        topics.forEach { sender.bus.publishMessageToBus(BrokerMessage(topicName = it, payload = payload, qosLevel = 1, isRetain = false, clientId = "test")) }
+        await("the last message") { receiver.topics.lastOrNull() == topics.last() }
+        val received = receiver.topics
+        assertEquals("first missing: ${(topics - received.toSet()).take(3)}", topics.size, received.size)
+        assertTrue("The order has changed", topics == received)
+    }
+
+    @Test
+    fun `a receiver that hangs does not block the publisher`() {
+        val release = CountDownLatch(1)
+        router.declareSubscriber(KeyExpr.tryFrom("r/**"), Callback<Sample> { release.await(20, TimeUnit.SECONDS) })
+        val sender = startBridge("a", null)
+        val payload = ByteArray(65_536)
+        var maxMs = 0L
+        captureWarnings { warnings ->
+            repeat(3_000) {
+                val start = System.nanoTime()
+                sender.bus.publishMessageToBus(BrokerMessage(topicName = "x/$it", payload = payload, qosLevel = 1, isRetain = false, clientId = "test"))
+                maxMs = maxOf(maxMs, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start))
+            }
+            assertTrue(warnings.toString(), warnings.any { it.contains("Zenoh is too slow") })
+        }
+        release.countDown()
+        assertTrue("A call took $maxMs ms", maxMs < 1_000)
+    }
+
     private companion object {
         const val QUERY_TIMEOUT_S = 3L
         const val PROBE = "test-probe"

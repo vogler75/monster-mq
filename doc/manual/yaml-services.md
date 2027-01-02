@@ -34,6 +34,9 @@ The ArchiveGroups and KafkaServer sections document record fields from the confi
 | `Zenoh.Deny` | array | `["$SYS/#"]` | Topic filters blocked from Zenoh publication federation |
 | `Zenoh.Deduplication.CacheSize` | integer ≥ 1 | `100000` | Maximum message fingerprints cached for deduplication |
 | `Zenoh.Deduplication.TtlSeconds` | integer ≥ 1 | `300` | Time-to-live for deduplication fingerprints in seconds |
+| `Zenoh.Publish.CongestionControl` | `QOS`, `DROP`, `BLOCK` | `QOS` | DROP: Zenoh discards messages if a link is congested. BLOCK: the sender waits. QOS: DROP for QoS 0 and BLOCK for QoS 1 and 2 |
+| `Zenoh.Publish.MaxQueued` | integer ≥ 1 | `100000` | Maximum number of messages that wait for the sender. Further ones are dropped. QoS 0 messages use at most half of it |
+| `Zenoh.Publish.MaxQueuedMb` | integer ≥ 1 | `64` | Maximum size of the waiting messages in MB. QoS 0 messages use at most half of it |
 | `Zenoh.Queries.MaxConcurrent` | integer ≥ 1 | `4` | Maximum number of Zenoh queries that read the message stores at the same time |
 | `Zenoh.Queries.MaxQueued` | integer ≥ 1 | `100` | Maximum number of waiting Zenoh queries. Further ones are answered with an error |
 | `Zenoh.Queries.MaxResults` | integer ≥ 1 | `10000` | Maximum number of topics in the reply to one Zenoh query. A reply that leaves out topics is marked as truncated |

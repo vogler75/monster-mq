@@ -174,6 +174,28 @@ wait for.
 An open session reconnects by itself after an interruption. The broker logs when it has lost the connection
 to all other nodes and when it is back. Messages published in the meantime are not sent later.
 
+### Congestion
+
+Messages are sent in the background, in the order in which the broker received them. A slow network does not
+delay the MQTT clients, but it can lose messages:
+
+```yaml
+Zenoh:
+  Publish:
+    CongestionControl: QOS
+    MaxQueued: 100000
+    MaxQueuedMb: 64
+```
+
+- `QOS` uses `DROP` for QoS 0 and `BLOCK` for QoS 1 and 2. With `DROP`, Zenoh discards a message if a link is
+  congested, and nobody is told. With `BLOCK`, the sender waits up to 5 seconds for each message. `DROP` and
+  `BLOCK` apply to all messages.
+- While the sender waits, up to `MaxQueued` messages or `MaxQueuedMb` megabytes are kept. Further ones are
+  dropped, and the log shows their number. QoS 0 messages use at most half of this space.
+
+QoS 1 and 2 publishers get their acknowledgement from the local broker and not from the others. Zenoh does
+not confirm the delivery, so the federation does not guarantee it for any QoS.
+
 ## Current-value queries
 
 The bridge declares Zenoh queryables for its mapped `Allow` expressions. A Zenoh

@@ -184,6 +184,17 @@
           },
           "additionalProperties": false
         },
+        "Publish": {
+          "type": "object",
+          "title": "Publishing",
+          "description": "How messages are sent to a congested Zenoh network",
+          "properties": {
+            "CongestionControl": { "type": "string", "title": "Congestion Control", "enum": ["QOS", "DROP", "BLOCK"], "default": "QOS", "description": "DROP: Zenoh discards messages if a link is congested. BLOCK: the sender waits. QOS: DROP for QoS 0 and BLOCK for QoS 1 and 2" },
+            "MaxQueued": { "type": "integer", "title": "Max Queued", "minimum": 1, "default": 100000, "description": "Maximum number of messages that wait for the sender. Further ones are dropped. QoS 0 messages use at most half of it" },
+            "MaxQueuedMb": { "type": "integer", "title": "Max Queued MB", "minimum": 1, "default": 64, "description": "Maximum size of the waiting messages in MB. QoS 0 messages use at most half of it" }
+          },
+          "additionalProperties": false
+        },
         "Queries": {
           "type": "object",
           "title": "Current-Value Queries",

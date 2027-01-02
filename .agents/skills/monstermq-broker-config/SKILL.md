@@ -73,6 +73,10 @@ Zenoh:
   RequireConnection: false    # true: stop the broker if the first connection attempt fails
   RemotePrefix: "monstermq/mqtt"
   LocalPrefix: ""
+  Publish:
+    CongestionControl: QOS    # QOS | DROP | BLOCK (QOS: QoS 0 drops, QoS 1/2 blocks the sender thread)
+    MaxQueued: 100000         # Messages waiting for the sender; more are dropped
+    MaxQueuedMb: 64
   Queries:                    # Limits for Zenoh current-value queries
     MaxConcurrent: 4
     MaxQueued: 100
