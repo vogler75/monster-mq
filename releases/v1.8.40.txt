@@ -1,0 +1,33 @@
+Release v1.8.40
+Built from commit: 3287d555
+Date: 2027-01-02 19:28:09
+
+Changes since v1.8.39:
+---
+3287d555 fix(sqlite): keep the queue settings of archive groups
+35456805 feat(monsterdb): add MonsterDB as store type
+c151bb75 fix(postgres): plan each fetch of a queue
+df8c299b feat(queue): acknowledge messages after they are stored
+0d87d5b4 fix(queue): write messages without waiting for idle queues
+a8eb3ff2 fix(zenoh): let only slow nodes lose messages
+375ed496 fix(peerlink): start after the persistent sessions are loaded
+04a49cba fix(zenoh): survive odd topics, slow nodes and interruptions
+8b0c8182 fix(setup): edit lists and objects of the configuration as JSON
+238a2275 docs(zenoh): describe the complete federation behavior
+68e4ace2 test(zenoh): test complete brokers and start them from the suite
+3df6c02e fix(zenoh): deliver messages once if PeerLink links the same brokers
+87b09a88 fix(metrics): count bus messages only when they are sent or received
+cc97ce78 fix(zenoh): keep QoS 1 and 2 messages while a link is congested
+ba6fd144 feat(zenoh): support user and password and native Zenoh settings
+6fba0d9a fix(zenoh): tell brokers with the same NodeName apart
+2fe72515 fix(zenoh): start the broker without Zenoh and connect later
+131ce258 fix(zenoh)!: use monstermq/mqtt as the default RemotePrefix
+b868b98d fix(zenoh): respect the Zenoh feature flag
+05f45ea7 fix(zenoh): answer queries on workers with limits
+ffac3246 fix(zenoh)!: return the data of every broker for wildcard queries
+09284b40 fix(zenoh): end every query and return only allowed, matching topics
+7789b407 fix(zenoh): expire deduplication entries without scanning the cache
+5a432ee6 fix(zenoh): clear retained messages on Zenoh deletes
+2bd0a30e fix(zenoh): deliver native messages once with overlapping filters
+288ad5c8 fix(zenoh): map topics, prefixes and filters to Zenoh keys without loss
+d21d9451 chore(version): prepare next version 1.8.40-dev
