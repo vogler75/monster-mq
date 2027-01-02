@@ -189,6 +189,32 @@ class MessageBusZenohTest {
         assertEquals(keys, bridge.topics)
     }
 
+    @Test
+    fun `overlapping allow filters deliver each native sample once`() {
+        val bridge = startBridge("a", "r/a/b/$PROBE", allow = listOf("a/+/x", "+/b/x", "a/b/#"))
+
+        // Two separate puts of the same value are two messages
+        put("r/a/b/x", "same")
+        put("r/a/b/x", "same")
+        put("r/a/c/x", "first filter only")
+        put("r/z/b/x", "second filter only")
+        put("r/a/b/end", "last filter only")
+
+        await("the last sample") { "a/b/end" in bridge.topics }
+        assertEquals(listOf("a/b/x", "a/b/x", "a/c/x", "z/b/x", "a/b/end"), bridge.topics)
+    }
+
+    @Test
+    fun `a topic starting with $ is delivered once although a wildcard subscription sees it too`() {
+        val bridge = startBridge("a", "r/%24a/$PROBE", allow = listOf("+/x", "\$a/#"))
+
+        put("r/%24a/x", "v")
+        put("r/%24a/end", "v")
+
+        await("the last sample") { "\$a/end" in bridge.topics }
+        assertEquals(listOf("\$a/x", "\$a/end"), bridge.topics)
+    }
+
     private companion object {
         const val PROBE = "test-probe"
     }

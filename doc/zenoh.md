@@ -47,7 +47,8 @@ The topic that equals `LocalPrefix` maps to the key that equals `RemotePrefix`.
 
 An `Allow` filter is limited to the topics below `LocalPrefix`. With `LocalPrefix: data/zenoh`, the
 filters `data/#` and `+/zenoh/#` both cover everything below the prefix. The broker logs a warning at
-startup for a filter that matches nothing there.
+startup for a filter that matches nothing there. Messages are delivered once, even if several `Allow`
+filters match.
 
 ### Encoding of special topics
 

@@ -80,8 +80,12 @@ class MessageBusZenoh(
                 val subscriptionKeys = subscriptionFilters
                     .map { ZenohTopicMapper.subscriptionKey(it, localPrefix, remotePrefix)!! }
 
-                val declaredSubscribers = subscriptionKeys.map { key ->
-                    opened.declareSubscriber(KeyExpr.tryFrom(key), Callback<Sample> { sample -> handleSample(sample) })
+                val declaredSubscribers = subscriptionKeys.mapIndexed { index, key ->
+                    // Zenoh delivers a sample once per matching subscriber, so only the first matching one handles it
+                    val isOwner = { topic: String ->
+                        subscriptionFilters.size == 1 || subscriptionFilters.indexOfFirst { TopicTree.matches(it, topic) } == index
+                    }
+                    opened.declareSubscriber(KeyExpr.tryFrom(key), Callback<Sample> { sample -> handleSample(sample, isOwner) })
                 }
                 
                 val declaredQueryables = subscriptionKeys.map { key ->
@@ -149,7 +153,7 @@ class MessageBusZenoh(
         }
     }
 
-    private fun handleSample(sample: Sample) {
+    private fun handleSample(sample: Sample, isOwner: (String) -> Boolean) {
         try {
             val key = sample.keyExpr.toString()
             val topic = ZenohTopicMapper.mapToMqttTopic(key, localPrefix, remotePrefix)
@@ -157,7 +161,7 @@ class MessageBusZenoh(
                 rejectedSampleWarning.warn { "Rejected Zenoh sample with key [$key]: it does not map to a valid MQTT topic" }
                 return
             }
-            if (!isAllowed(topic)) return
+            if (!isAllowed(topic) || !isOwner(topic)) return
 
             val decoded = ZenohMessageEnvelope.decode(topic, sample.payload.toBytes(), sample.attachment?.toBytes())
             if (decoded.origin == brokerId || !remember(decoded.message.messageUuid)) return
