@@ -288,7 +288,8 @@ class Puller(
                 ownRoot = "",
                 epoch = hs.epoch,
                 mode = SNAP_NONE,
-                rttHalf = hs.rttHalfMs
+                rttHalf = hs.rttHalfMs,
+                sourceHasStamps = remoteBroker.get()?.type == BrokerTypeFull
             )
 
             var mode = SNAP_NONE

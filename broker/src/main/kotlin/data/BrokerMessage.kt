@@ -52,7 +52,9 @@ class BrokerMessage(
     val username: String? = null,
     // Outbound QoS 1/2 state of a queued message, read from the queue store: 0 = not sent yet,
     // 1 = PUBLISH sent with packet id messageId, 2 = PUBREC received (PUBREL pending)
-    val deliveryStage: Int = 0
+    val deliveryStage: Int = 0,
+    // Identifies the message on all links between brokers, see MessageStamp. Only set with an external message bus
+    @Transient var stamp: Long? = null
 ): Serializable {
     
     init {
@@ -77,6 +79,9 @@ class BrokerMessage(
     }
     
     companion object {
+        // Disk queues contain serialized messages. This is the id that Java derived before the field stamp was added
+        private const val serialVersionUID = -1850992759868744140L
+
         fun getPayloadFromBase64(s: String): ByteArray = Base64.getDecoder().decode(s)
 
         /** User properties as a JSON array of [key, value] pairs, keeping order and duplicate keys. */
@@ -250,11 +255,12 @@ class BrokerMessage(
         peerSource: String? = this.peerSource,
         isWill: Boolean = this.isWill,
         username: String? = this.username,
-        deliveryStage: Int = this.deliveryStage
+        deliveryStage: Int = this.deliveryStage,
+        stamp: Long? = this.stamp
     ): BrokerMessage = BrokerMessage(
         messageUuid, messageId, topicName, payload, qosLevel, isRetain, isDup, isQueued, clientId, senderId, time,
         messageExpiryInterval, payloadFormatIndicator, contentType, responseTopic, correlationData, userProperties, originNodeId,
-        peer, peerSource, isWill, username, deliveryStage
+        peer, peerSource, isWill, username, deliveryStage, stamp
     )
 
     // The clone functions return this instance when nothing changes, BrokerMessage is immutable

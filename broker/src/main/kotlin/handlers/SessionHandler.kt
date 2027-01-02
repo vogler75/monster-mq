@@ -8,6 +8,7 @@ import at.rocworks.Monster
 import at.rocworks.MqttClient
 import at.rocworks.Utils
 import at.rocworks.bus.IMessageBus
+import at.rocworks.bus.MessageStamp
 import at.rocworks.extensions.Oa4jBridge
 import at.rocworks.cluster.DataReplicator
 import at.rocworks.cluster.SetMapReplicator
@@ -2048,13 +2049,21 @@ open class SessionHandler(
     }
 
     internal fun receiveFromExternalBus(message: BrokerMessage) {
+        // A message of this broker that another one got through PeerLink and forwarded
+        if (message.peerSource != null && message.peerSource == peerLinkManager?.nodeId) return
         messageBusIn.incrementAndGet()
         publishMessage(message, forwardToExternalBus = false)
     }
 
+    private fun withStamp(message: BrokerMessage): BrokerMessage {
+        val stamp = MessageStamp.next(message.time)
+        // A message object can be published several times, and the links may still use it
+        return if (message.stamp == null) message.also { it.stamp = stamp } else message.copy(stamp = stamp)
+    }
+
     private fun publishMessage(original: BrokerMessage, forwardToExternalBus: Boolean) {
         val resolver = VirtualTopicTreeManager.resolver()
-        val message = if (!resolver.isEmpty && resolver.inVirtualNamespace(original.topicName)) {
+        val resolved = if (!resolver.isEmpty && resolver.inVirtualNamespace(original.topicName)) {
             val res = resolver.publish(original.topicName)
             if (res.reject != null) {
                 logger.fine { "Publish to virtual topic [${original.topicName}] rejected: ${res.reject}" }
@@ -2063,6 +2072,8 @@ open class SessionHandler(
             val canonical = res.canonical ?: original.topicName
             if (canonical != original.topicName) original.copy(topicName = canonical) else original
         } else original
+        // Before the capture, so that PeerLink and the external bus carry the same stamp
+        val message = if (forwardToExternalBus && messageBus.isExternalTransport && resolved.peer == null) withStamp(resolved) else resolved
 
         if (message.peer == null && message.peerSource == null) {
             peerLinkManager?.capture(message)

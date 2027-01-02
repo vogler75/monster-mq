@@ -38,6 +38,7 @@ object ZenohMessageEnvelope {
             if (peerSrc != null) {
                 put("peerSource", peerSrc)
             }
+            if (message.stamp != null) put("stamp", message.stamp)
         }
         .encode()
         .toByteArray(Charsets.UTF_8)
@@ -78,7 +79,8 @@ object ZenohMessageEnvelope {
                     responseTopic = json.getString("responseTopic"),
                     correlationData = json.getString("correlationData")?.let(Base64.getDecoder()::decode),
                     userProperties = properties,
-                    peerSource = json.getString("peerSource")
+                    peerSource = json.getString("peerSource"),
+                    stamp = json.getLong("stamp")
                 )
             )
         } catch (_: Exception) {

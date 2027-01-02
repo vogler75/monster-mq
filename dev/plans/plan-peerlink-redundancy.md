@@ -252,6 +252,8 @@ Example: main-1 pulls `plant/#` from edge-a, and its Zenoh config has `Allow: ["
 - **edge-a linked to main-1 and main-2, both in one federation.** Both publish the replica to Zenoh. Zenoh's dedup cache (`MessageBusZenoh.kt:142`, `remember(messageUuid)`) drops the second copy on every other broker.
 - **main-2 gets the record directly from edge-a and through Zenoh from main-1.** The injector registers the uuid of every applied replica in the Zenoh dedup cache, so the later Zenoh copy is dropped. If the Zenoh copy comes first, the injector finds the uuid already in the cache and skips the replica, counted as `zenohDupSkipped` (Kotlin-only status field, added next to the edge fields).
 
+**Two Core brokers linked by both.** The uuid above is unknown to the source, and a broker also captures messages that it receives through Zenoh, so a direct double link needs an id that survives both paths. A Core broker with an external bus gives every message a stamp: its time in ms plus a sequence number in the sub-ms digits. It is sent as `publishWallNs` in the PeerLink record and as `stamp` in the Zenoh envelope, and the dedup cache uses `(topic, clientId, stamp)` instead of the uuid (`K/bus/MessageStamp.kt`). Stamps are only used from sources that announce the broker type of Core; for Edge records the uuid remains.
+
 This dedup is limited by the cache window (`Zenoh.Deduplication.TtlSeconds`, default 300 s, and `CacheSize`). Docs: prefer linking each edge to one broker of a federation.
 
 **Retained snapshot.** The FILL snapshot serves the local retained store, which also contains values received through Zenoh. That is consistent with the rule above: they are broker data and are filtered by `Capture.Include/Exclude` like the live stream.

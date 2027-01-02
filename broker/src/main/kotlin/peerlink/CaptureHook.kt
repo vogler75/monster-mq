@@ -264,7 +264,7 @@ class CaptureHook(
 
         val rec = Record(
             flags = flags,
-            publishWallNs = message.time.toEpochMilli() * 1_000_000L,
+            publishWallNs = message.stamp ?: (message.time.toEpochMilli() * 1_000_000L),
             captureMonoMs = log?.monoMs(System.nanoTime()) ?: 0L,
             expirySec = expiry,
             payloadFormat = (message.payloadFormatIndicator ?: 0).toByte(),

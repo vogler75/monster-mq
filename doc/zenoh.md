@@ -203,6 +203,11 @@ that a filter or a full queue held back. Messages that Zenoh itself discards wit
 `messageBusIn` counts the messages that were received and accepted. Both also contain the traffic of the
 other links between brokers, such as PeerLink replicas.
 
+### Brokers that are also linked by PeerLink
+
+Brokers can be linked by both [PeerLink](peerlink.md#zenoh-coexistence) and Zenoh. Each message is still
+delivered once on every broker. See there for the limits.
+
 ## Current-value queries
 
 The bridge declares Zenoh queryables for its mapped `Allow` expressions. A Zenoh

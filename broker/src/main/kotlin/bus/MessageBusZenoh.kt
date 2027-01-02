@@ -155,7 +155,7 @@ class MessageBusZenoh(
     override fun publishMessageToBus(message: BrokerMessage, onSent: () -> Unit) {
         if (connection?.session == null || !isAllowed(message.topicName)) return
         val zenohKey = ZenohTopicMapper.mapToZenohKey(message.topicName, localPrefix, remotePrefix) ?: return
-        remember(message.messageUuid)
+        remember(MessageStamp.linkId(message))
         sender.offer(ZenohSender.Item(zenohKey, message, onSent))
     }
 
@@ -193,7 +193,8 @@ class MessageBusZenoh(
             } else {
                 ZenohMessageEnvelope.decode(topic, sample.payload.toBytes(), sample.attachment?.toBytes())
             }
-            if (decoded.instance == instanceId || !remember(decoded.message.messageUuid)) return
+            if (decoded.instance == null) decoded.message.stamp = sample.timestamp?.let(MessageStamp::of)
+            if (decoded.instance == instanceId || !remember(MessageStamp.linkId(decoded.message))) return
             if (decoded.origin == brokerId) checkNodeName(decoded)
             // Not vertx.runOnContext: it uses a new context for each thread of Zenoh, which changes the order
             context.runOnContext { callback?.invoke(decoded.message) }

@@ -503,8 +503,25 @@ PeerLink and Zenoh federation can run on the same broker:
   to `Capture.Include` / `Exclude`.
 - A message that crossed a PeerLink hop carries its origin (`peerSource`) and
   is never captured into another PeerLink log.
-- A message that arrives through both PeerLink and Zenoh is applied once
-  (`zenohDupSkipped` in the status).
+- Two Core brokers may be linked by both. Each message is applied once on every
+  broker, whichever copy arrives first, and it does not come back to its
+  publisher. `zenohDupSkipped` in the status counts the replicas that were
+  skipped because the Zenoh copy was faster.
+
+To recognize the copies, a Core broker with Zenoh writes a sequence number into
+the sub-millisecond digits of the publication time in its PeerLink records. The
+protocol is unchanged, and Edge brokers see a normal time. Limits:
+
+- All Core brokers need a version that does this. Records of older ones are
+  still applied, but can arrive twice.
+- A broker remembers a message for `Zenoh.Deduplication.TtlSeconds` (300 s) and
+  at most `CacheSize` messages. Replicas that PeerLink delivers later than that,
+  after a long outage, are applied again.
+- Messages of native Zenoh applications are recognized by the timestamp that a
+  Zenoh router adds. Without a router (peer mode), brokers linked by both get
+  them more than once. Exclude these topics with `Capture.Exclude`.
+- A retained snapshot that a broker pulls through PeerLink is forwarded to
+  Zenoh as new messages. Its source ignores them.
 
 ---
 

@@ -2,6 +2,7 @@ package at.rocworks.peerlink
 
 import at.rocworks.Utils
 import at.rocworks.bus.IMessageBus
+import at.rocworks.bus.MessageStamp
 import at.rocworks.data.BrokerMessage
 import at.rocworks.data.PeerForward
 import at.rocworks.handlers.SessionHandler
@@ -179,6 +180,8 @@ data class ApplyContext(
     val srcRoot: String = "",
     val ownRoot: String = "",
     val epoch: Long = 0L,
+    // Edge sends real nanoseconds, which are not unique for each message
+    val sourceHasStamps: Boolean = false,
     var mode: Int = SNAP_NONE,
     var present: Map<String, Long>? = null,
     var rttHalf: Long = 0L,
@@ -395,15 +398,10 @@ class Injector(
             snapshot = v.snapshot()
         )
 
-        // Zenoh dedup check (plan 5a, 6.1)
+        // Every broker that pulls this record derives the same id
         val msb = SessionTimes.hashId(sourceNodeId) xor ac.epoch
         val lsb = if (isSnapshotBatch) UUID.randomUUID().leastSignificantBits else off
         val msgUuid = UUID(msb, lsb).toString()
-        if (messageBus.isExternalTransport && !messageBus.rememberMessageUuid(msgUuid)) {
-            zenohDupSkipped.increment()
-            return
-        }
-
         val q = v.qos().toInt()
         var createdSec = maxOf((now - ageMs) / 1000L, 1L)
         var mei: Long? = if (v.expirySec > 0L) v.expirySec else null
@@ -461,8 +459,13 @@ class Injector(
             responseTopic = responseTopic,
             correlationData = correlationData,
             payloadFormatIndicator = if (v.hasPayloadFormat()) (v.payloadFormat.toInt() and 1) else null,
-            userProperties = if (userProps.isNotEmpty()) userProps else null
+            userProperties = if (userProps.isNotEmpty()) userProps else null,
+            stamp = v.publishWallNs.takeIf { ac.sourceHasStamps && !v.snapshot() && MessageStamp.isStamp(it) }
         )
+        if (messageBus.isExternalTransport && !messageBus.rememberMessageUuid(MessageStamp.linkId(msg))) {
+            zenohDupSkipped.increment()
+            return
+        }
 
         if (!isSnapRecord) {
             var lag = 0L
