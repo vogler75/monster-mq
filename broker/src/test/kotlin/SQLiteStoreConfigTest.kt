@@ -3,8 +3,11 @@ package at.rocworks
 import at.rocworks.handlers.ArchiveGroup
 import at.rocworks.stores.ArchiveConfigStoreFactory
 import at.rocworks.stores.DeviceConfigStoreFactory
+import at.rocworks.stores.MessageArchiveType
+import at.rocworks.stores.MessageStoreType
 import at.rocworks.stores.MetricsStoreFactory
 import at.rocworks.stores.MetricsStoreType
+import at.rocworks.stores.PayloadFormat
 import at.rocworks.stores.StoreType
 import at.rocworks.stores.UserFactory
 import at.rocworks.stores.factories.DataCatalogStoreFactory
@@ -15,6 +18,7 @@ import io.vertx.core.Future
 import io.vertx.core.Vertx
 import io.vertx.core.json.JsonObject
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -80,6 +84,25 @@ class SQLiteStoreConfigTest {
         } finally {
             broker.destroyForcibly().waitFor()
         }
+    }
+
+    @Test
+    fun `every setting of an archive group is read back`() {
+        val store = ArchiveConfigStoreSQLite("${folder.root.path}/monstermq.db")
+        vertx.deployVerticle(SQLiteVerticle()).get()
+        vertx.deployVerticle(store).get()
+        val group = ArchiveGroup("Test", listOf("a/#", "b/+"), true, MessageStoreType.SQLITE, MessageArchiveType.POSTGRES, PayloadFormat.JSON,
+            lastValRetentionStr = "1d", archiveRetentionStr = "30d", purgeIntervalStr = "2h", databaseConnectionName = "plant", redisDbNumber = 3,
+            databaseConfig = JsonObject(), queueType = "DISK", queueSize = 5000, bulkSize = 100, bulkTimeoutMs = 50, queueDiskPath = "data/other",
+            lastValReadOnly = true, archiveReadOnly = true)
+        fun settings(group: ArchiveGroup) = listOf(group.name, group.topicFilter, group.retainedOnly, group.getLastValType(), group.getArchiveType(),
+            group.payloadFormat, group.getLastValRetention(), group.getArchiveRetention(), group.getPurgeInterval(), group.getDatabaseConnectionName(),
+            group.getRedisDbNumber(), group.queueType, group.queueSize, group.bulkSize, group.bulkTimeoutMs, group.queueDiskPath,
+            group.lastValReadOnly, group.archiveReadOnly)
+
+        store.saveArchiveGroup(group, enabled = true).get()
+        assertEquals(settings(group), settings(store.getArchiveGroup("Test").get()!!.archiveGroup))
+        assertEquals(settings(group), settings(store.getAllArchiveGroups().get().single().archiveGroup))
     }
 
     @Test

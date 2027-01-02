@@ -2,6 +2,7 @@ package at.rocworks
 
 import at.rocworks.bus.EventBusAddresses
 import at.rocworks.data.BrokerMessage
+import at.rocworks.handlers.ArchiveGroup
 import at.rocworks.handlers.ArchiveHandler
 import at.rocworks.handlers.MessageHandler
 import at.rocworks.stores.MessageStoreMemory
@@ -168,8 +169,8 @@ class ArchiveGroupStartTest {
 
     private fun start(name: String = "Test") = assertTrue(archiveHandler.startArchiveGroup(name).get())
 
-    private fun publish(count: Int) = repeat(count) {
-        messageHandler.saveMessage(BrokerMessage(topicName = "test/$it", payload = "$it".toByteArray(), qosLevel = 0, isRetain = false, clientId = "client"))
+    private fun publish(count: Int, handler: MessageHandler = messageHandler) = repeat(count) {
+        handler.saveMessage(BrokerMessage(topicName = "test/$it", payload = "$it".toByteArray(), qosLevel = 0, isRetain = false, clientId = "client"))
     }
 
     /** Messages per second that were written since the last call */
@@ -317,6 +318,18 @@ class ArchiveGroupStartTest {
         archiveGroups.getJsonObject(0).put("QueueDiskPath", folder.newFile().path) // Not a directory
         assertFalse(archiveHandler.startArchiveGroup("Test").get())
         assertFalse(archiveHandler.getArchiveGroupStatus("Test").getBoolean("deployed"))
+    }
+
+    @Test
+    fun `the broker starts a group without its queue if that cannot be opened`() {
+        configure("NONE", "POSTGRES", "DISK")
+        val config = archiveGroups.getJsonObject(0).put("QueueDiskPath", folder.newFile().path) // Not a directory
+        val group = ArchiveGroup.fromConfig(config, JsonObject().put("Postgres", JsonObject().put("Url", "jdbc:fake:").put("User", "").put("Pass", "")))
+        vertx.deployVerticle(group, group.deploymentOptions()).get()
+        val handler = MessageHandler(MessageStoreMemory("Retained"), listOf(group))
+        vertx.deployVerticle(handler).get()
+        publish(20, handler)
+        waitFor("20 rows") { database.archivedTopics.size == 20 }
     }
 
     @Test

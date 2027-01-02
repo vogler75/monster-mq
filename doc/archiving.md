@@ -344,6 +344,10 @@ the table exists. Until then the messages wait in the queue of the group:
 - `queueType: MEMORY` or `DISK`: until the archive takes them, up to `queueSize`
   messages.
 
+If the file of a `DISK` queue cannot be opened, the group cannot be enabled. At
+the start of the broker, such a group runs without its queue, and the log shows
+the error.
+
 Groups can select a saved database connection through `databaseConnectionName`.
 Manage connections with `archiveGroup.createDatabaseConnection`,
 `updateDatabaseConnection`, and `deleteDatabaseConnection`. Buffering settings

@@ -63,7 +63,12 @@ class MessageHandler(
         logger.fine("Start message handler.")
         writerThread("RM", retainedQueueStore, ::retainedQueueWriter)
         archiveGroups.forEach { group ->
-            registerArchiveGroup(group)
+            try {
+                registerArchiveGroup(group)
+            } catch (e: Exception) { // One unusable queue directory must not stop the broker
+                logger.severe("Archive group [${group.name}] runs without its queue and loses messages while its database is unreachable: ${e.message}")
+                registerArchiveGroup(group, queueType = "NONE")
+            }
         }
 
         // Setup event bus handlers for archive metrics
@@ -145,8 +150,8 @@ class MessageHandler(
     /**
      * Register an archive group for message routing (both startup and runtime)
      */
-    fun registerArchiveGroup(archiveGroup: ArchiveGroup) {
-        logger.info("Registering archive group [${archiveGroup.name}] with MessageHandler (QueueType: ${archiveGroup.queueType})")
+    fun registerArchiveGroup(archiveGroup: ArchiveGroup, queueType: String = archiveGroup.queueType) {
+        logger.info("Registering archive group [${archiveGroup.name}] with MessageHandler (QueueType: $queueType)")
 
         // Initialize metrics counters
         archiveWriteCounters[archiveGroup.name] = AtomicLong(0)
@@ -159,7 +164,7 @@ class MessageHandler(
 
         // Create queue and writer thread only if this archive group has an archive and is not archiveReadOnly
         if (archiveGroup.hasArchive && !archiveGroup.archiveReadOnly) {
-            val queue: IMessageQueue = when (archiveGroup.queueType) {
+            val queue: IMessageQueue = when (queueType) {
                 "DISK" -> MessageQueueDisk(
                     queueName = "archive",
                     deviceName = archiveGroup.name,
@@ -304,14 +309,14 @@ class MessageHandler(
                     } catch (e: Exception) {
                         val now = System.currentTimeMillis()
                         if (now - lastErrorLog > 5000) {
-                            if (archiveGroup.queueType == "NONE") {
+                            if (queue is MessageQueueNone) {
                                 logger.warning("Error writing batch to archive [$threadName]: ${e.message} (Store-and-Forward disabled)")
                             } else {
                                 logger.warning("Error writing batch to archive [$threadName]: ${e.message}. Retrying batch via Store-and-Forward...")
                             }
                             lastErrorLog = now
                         }
-                        if (archiveGroup.queueType != "NONE") {
+                        if (queue !is MessageQueueNone) {
                             Thread.sleep(1000)
                         }
                     }

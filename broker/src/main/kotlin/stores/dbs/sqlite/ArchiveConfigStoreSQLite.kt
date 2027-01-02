@@ -349,6 +349,11 @@ class ArchiveConfigStoreSQLite(
             databaseConnectionName = row.getString("database_connection_name"),
             redisDbNumber = row.getInteger("redis_db_number"),
             databaseConfig = JsonObject(), // Will be populated from config
+            queueType = row.getString("queue_type") ?: "NONE",
+            queueSize = row.getInteger("queue_size")?.takeIf { it > 0 } ?: 100000,
+            bulkSize = row.getInteger("bulk_size")?.takeIf { it > 0 } ?: 4000,
+            bulkTimeoutMs = row.getLong("bulk_timeout_ms")?.takeIf { it > 0 } ?: 250L,
+            queueDiskPath = row.getString("queue_disk_path") ?: "data/queue",
             lastValReadOnly = lastValReadOnly,
             archiveReadOnly = archiveReadOnly
         )
